@@ -94,7 +94,7 @@ export const botConfig = {
     colors: {
       // Main brand colors.
       primary: "#6B3FA0",
-      secondary: "##1E1B2E",
+      secondary: "#1E1B2E",
 
       // Standard status colors for success/error/warning/info messages.
       success: "#57F287",
