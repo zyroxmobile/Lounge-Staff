@@ -165,7 +165,7 @@ export const botConfig = {
       // Plural display name.
       namePlural: "crystals",
       // Currency symbol shown in balances.
-      symbol: "<:crystal:1581679051800580166>",
+      symbol: "",
     },
 
     // Starting balance for new users.
