@@ -4,13 +4,13 @@ import { EmbedBuilder } from 'discord.js';
 import { logger } from '../../utils/logger.js';
 import { getGuildConfig, setGuildConfig } from '../config/guildConfig.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
-import { addXp } from './xpSystem.js';
 import { getUserLevelKey } from '../../utils/database/keys.js';
+import { botConfig } from '../../config/bot.js';
 
 const BASE_XP = 100;
-const XP_MULTIPLIER = 1;
 const MAX_LEVEL = 1000;
 const MIN_LEVEL = 0;
+const ROYAL_COLOR = botConfig.embeds?.colors?.primary || '#6B3FA0';
 
 export function getXpForLevel(level) {
   if (!Number.isInteger(level) || level < 0 || level > MAX_LEVEL) {
@@ -34,13 +34,13 @@ export function getLevelFromXp(xp) {
 
   let level = 0;
   let xpNeeded = 0;
-  
+
   while (xp >= getXpForLevel(level) && level < MAX_LEVEL) {
     xpNeeded = getXpForLevel(level);
     xp -= xpNeeded;
     level++;
   }
-  
+
   return {
     level: Math.min(level, MAX_LEVEL),
     currentXp: xp,
@@ -58,7 +58,6 @@ export function calculateTotalXp(level, currentXp = 0) {
 
 export async function getLeaderboard(client, guildId, limit = 10) {
   try {
-    
     if (!guildId || typeof guildId !== 'string') {
       throw new TitanBotError(
         'Invalid guild ID',
@@ -76,17 +75,17 @@ export async function getLeaderboard(client, guildId, limit = 10) {
       logger.warn(`Guild ${guildId} not found in cache`);
       return [];
     }
-    
+
     const members = await guild.members.fetch().catch(error => {
       logger.error(`Failed to fetch members for guild ${guildId}:`, error);
       return new Map();
     });
 
     const leaderboard = [];
-    
+
     for (const [userId, member] of members) {
       if (member.user.bot) continue;
-      
+
       const data = await getUserLevelData(client, guildId, userId);
       if (data && (data.totalXp > 0 || data.level > 0)) {
         leaderboard.push({
@@ -97,15 +96,14 @@ export async function getLeaderboard(client, guildId, limit = 10) {
         });
       }
     }
-    
+
     leaderboard.sort((a, b) => b.totalXp - a.totalXp);
-    
+
     leaderboard.forEach((entry, index) => {
       entry.rank = index + 1;
     });
-    
+
     return leaderboard.slice(0, limit);
-    
   } catch (error) {
     logger.error('Error getting leaderboard:', error);
     if (error instanceof TitanBotError) throw error;
@@ -119,65 +117,63 @@ export async function getLeaderboard(client, guildId, limit = 10) {
 
 export function createLeaderboardEmbed(leaderboard, guild) {
   const embed = new EmbedBuilder()
-    .setTitle(`🏆 ${guild.name} Leaderboard`)
-    .setColor('#2ecc71')
+    .setTitle(`✦ ${guild.name} Lounge Leaderboard`)
+    .setColor(ROYAL_COLOR)
     .setTimestamp();
-    
+
   if (!leaderboard || leaderboard.length === 0) {
-    embed.setDescription('No users on the leaderboard yet!');
+    embed.setDescription('No members have earned XP in the lounge yet!');
     return embed;
   }
-  
+
   const top3 = leaderboard.slice(0, 3);
   const rest = leaderboard.slice(3);
-  
+
   const top3Text = top3.map((user, index) => {
     const medal = ['🥇', '🥈', '🥉'][index];
-    return `${medal} **#${user.rank}** ${user.username} - Level ${user.level} (${user.totalXp} XP)`;
+    return `${medal} **#${user.rank}** ${user.username} • Level ${user.level} (${user.totalXp.toLocaleString()} XP)`;
   }).join('\n');
-  
+
   const restText = rest.map(user => {
-    return `**#${user.rank}** ${user.username} - Level ${user.level} (${user.totalXp} XP)`;
+    return `**#${user.rank}** ${user.username} • Level ${user.level} (${user.totalXp.toLocaleString()} XP)`;
   }).join('\n');
-  
+
   embed.setDescription(
-    `**Top Members**\n${top3Text}${restText ? '\n\n' + restText : ''}`
+    `**Top Lounge Members**\n${top3Text}${restText ? '\n\n' + restText : ''}`
   );
-  
+
   return embed;
 }
 
 export async function getLevelingConfig(client, guildId) {
+  const defaults = {
+    enabled: true,
+    xpPerMessage: { min: 30, max: 150 },
+    xpCooldown: 20,
+    levelUpMessage: '{user} has ascended from level **{oldLevel}** to level **{level}**!',
+    levelUpChannel: null,
+    ignoredChannels: [],
+    ignoredRoles: [],
+    blacklistedUsers: [],
+    roleRewards: {},
+    announceLevelUp: true,
+    xpMultiplier: 1
+  };
+
   try {
     const guildConfig = await getGuildConfig(client, guildId);
-    return guildConfig.leveling || {
-      enabled: true,
-      xpPerMessage: { min: 15, max: 25 },
-      xpCooldown: 20,
-      levelUpMessage: '{user} has leveled up to level {level}!',
-      levelUpChannel: null,
-      ignoredChannels: [],
-      ignoredRoles: [],
-      blacklistedUsers: [],
-      roleRewards: {},
-      announceLevelUp: true,
-      xpMultiplier: 1
+    const saved = guildConfig?.leveling || {};
+    return {
+      ...defaults,
+      ...saved,
+      xpPerMessage: {
+        min: saved.xpPerMessage?.min ?? saved.xpRange?.min ?? defaults.xpPerMessage.min,
+        max: saved.xpPerMessage?.max ?? saved.xpRange?.max ?? defaults.xpPerMessage.max,
+      },
     };
   } catch (error) {
     logger.error(`Error getting leveling config for guild ${guildId}:`, error);
-    return {
-      enabled: true,
-      xpPerMessage: { min: 15, max: 25 },
-      xpCooldown: 20,
-      levelUpMessage: '{user} has leveled up to level {level}!',
-      levelUpChannel: null,
-      ignoredChannels: [],
-      ignoredRoles: [],
-      blacklistedUsers: [],
-      roleRewards: {},
-      announceLevelUp: true,
-      xpMultiplier: 1
-    };
+    return defaults;
   }
 }
 
@@ -192,7 +188,7 @@ export async function getUserLevelData(client, guildId, userId) {
 
     const key = getUserLevelKey(guildId, userId);
     const data = await client.db.get(key);
-    
+
     if (!data) {
       return {
         xp: 0,
@@ -202,7 +198,7 @@ export async function getUserLevelData(client, guildId, userId) {
         rank: 0
       };
     }
-    
+
     return {
       xp: Math.max(0, data.xp || 0),
       level: Math.max(0, Math.min(data.level || 0, MAX_LEVEL)),
@@ -287,7 +283,7 @@ export async function saveLevelingConfig(client, guildId, config) {
 
     guildConfig.leveling = config;
     await setGuildConfig(client, guildId, guildConfig);
-    
+
     logger.info(`Leveling config updated for guild ${guildId}`);
   } catch (error) {
     logger.error(`Error saving leveling config for guild ${guildId}:`, error);
@@ -320,7 +316,8 @@ export async function addLevels(client, guildId, userId, levels) {
     }
 
     const userData = await getUserLevelData(client, guildId, userId);
-    const newLevel = userData.level + levels;
+    const oldLevel = userData.level;
+    const newLevel = oldLevel + levels;
 
     if (newLevel > MAX_LEVEL) {
       throw new TitanBotError(
@@ -338,9 +335,9 @@ export async function addLevels(client, guildId, userId, levels) {
     userData.totalXp = newTotalXp;
 
     await saveUserLevelData(client, guildId, userId, userData);
-    
-    logger.info(`Added ${levels} levels to user ${userId} in guild ${guildId}`);
-    return userData;
+
+    logger.info(`Added ${levels} levels (${oldLevel} -> ${newLevel}) to user ${userId} in guild ${guildId}`);
+    return { ...userData, oldLevel, newLevel };
   } catch (error) {
     logger.error(`Error adding levels for user ${userId}:`, error);
     if (error instanceof TitanBotError) throw error;
@@ -382,7 +379,7 @@ export async function removeLevels(client, guildId, userId, levels) {
     userData.totalXp = newTotalXp;
 
     await saveUserLevelData(client, guildId, userId, userData);
-    
+
     logger.info(`Removed ${levels} levels from user ${userId} in guild ${guildId}`);
     return userData;
   } catch (error) {
@@ -416,7 +413,7 @@ export async function setUserLevel(client, guildId, userId, level) {
     }
 
     const userData = await getUserLevelData(client, guildId, userId);
-    
+
     const newXp = 0;
     const newTotalXp = calculateTotalXp(level, newXp);
 
@@ -425,7 +422,7 @@ export async function setUserLevel(client, guildId, userId, level) {
     userData.totalXp = newTotalXp;
 
     await saveUserLevelData(client, guildId, userId, userData);
-    
+
     logger.info(`Set level for user ${userId} to ${level} in guild ${guildId}`);
     return userData;
   } catch (error) {
@@ -450,7 +447,7 @@ export async function deleteUserLevelData(client, guildId, userId) {
 
     const key = getUserLevelKey(guildId, userId);
     await client.db.delete(key);
-    
+
     logger.debug(`Deleted level data for user ${userId} in guild ${guildId}`);
   } catch (error) {
     logger.error(`Error deleting level data for user ${userId}:`, error);
@@ -458,3 +455,189 @@ export async function deleteUserLevelData(client, guildId, userId) {
     logger.warn(`Could not delete level data for user ${userId} in guild ${guildId}`);
   }
 }
+```[span_10](start_span)[span_10](end_span)
+
+#### D. `src/services/leveling/xpSystem.js`
+```javascript
+// xpSystem.js
+
+import { logger } from '../../utils/logger.js';
+import { getLevelingConfig, getXpForLevel, getUserLevelData, saveUserLevelData } from './leveling.js';
+import { logEvent, EVENT_TYPES } from '../loggingService.js';
+import { formatLogLine } from '../../utils/logging/logEmbeds.js';
+import { Mutex } from '../../utils/mutex.js';
+import { wrapServiceBoundary } from '../../utils/errorHandler.js';
+import { generateLevelUpCardAttachment } from '../../utils/levelingCard.js';
+
+export const addXp = wrapServiceBoundary(async function addXp(client, guild, member, xpToAdd) {
+  const lockKey = `leveling:${guild.id}:${member.user.id}`;
+  return await Mutex.runExclusive(lockKey, async () => {
+    if (!xpToAdd || xpToAdd <= 0) {
+      return null;
+    }
+
+    const config = await getLevelingConfig(client, guild.id);
+
+    if (!config.enabled) {
+      return null;
+    }
+
+    const levelData = await getUserLevelData(client, guild.id, member.user.id);
+    const initialLevel = levelData.level;
+
+    levelData.xp += xpToAdd;
+    levelData.totalXp += xpToAdd;
+    levelData.lastMessage = Date.now();
+
+    let xpNeededForNextLevel = getXpForLevel(levelData.level);
+    let didLevelUp = false;
+
+    while (levelData.xp >= xpNeededForNextLevel && levelData.level < 1000) {
+      levelData.xp -= xpNeededForNextLevel;
+      levelData.level += 1;
+      didLevelUp = true;
+      xpNeededForNextLevel = getXpForLevel(levelData.level);
+
+      logger.info(`✦ ${member.user.tag} leveled up to level ${levelData.level} in ${guild.name}`);
+
+      if (config.roleRewards && config.roleRewards[levelData.level]) {
+        await awardRoleReward(guild, member, config.roleRewards[levelData.level], levelData.level);
+      }
+    }
+
+    if (didLevelUp) {
+      if (config.announceLevelUp) {
+        await sendLevelUpAnnouncement(guild, member, levelData, config, initialLevel);
+      }
+
+      try {
+        await logEvent({
+          client,
+          guildId: guild.id,
+          eventType: EVENT_TYPES.LEVELING_LEVELUP,
+          data: {
+            title: 'Level Up',
+            lines: [
+              formatLogLine('Member', `${member.user.tag} (\`${member.user.id}\`)`),
+              formatLogLine('Level Transition', `${initialLevel} ➔ ${levelData.level}`),
+              formatLogLine('Levels Gained', (levelData.level - initialLevel).toString()),
+              formatLogLine('Total XP', levelData.totalXp.toString()),
+            ],
+            userId: member.user.id,
+          },
+        });
+      } catch (logError) {
+        logger.debug('Failed to log leveling event:', logError.message);
+      }
+    }
+
+    await saveUserLevelData(client, guild.id, member.user.id, levelData);
+
+    return {
+      oldLevel: initialLevel,
+      level: levelData.level,
+      xp: levelData.xp,
+      totalXp: levelData.totalXp,
+      xpNeeded: getXpForLevel(levelData.level + 1),
+      leveledUp: didLevelUp,
+    };
+  });
+}, {
+  service: 'xpSystem',
+  operation: 'addXp',
+  userMessage: 'Failed to award XP. Please try again.',
+});
+
+async function awardRoleReward(guild, member, roleId, level) {
+  try {
+    const role = guild.roles.cache.get(roleId);
+
+    if (!role) {
+      logger.warn(`Role ${roleId} not found for level ${level} reward in guild ${guild.id}`);
+      return;
+    }
+
+    if (member.roles.cache.has(roleId)) {
+      return;
+    }
+
+    await member.roles.add(role, `Level ${level} reward`);
+    logger.info(`✦ Awarded role ${role.name} to ${member.user.tag} for reaching level ${level}`);
+  } catch (error) {
+    logger.error(`Failed to award role reward to ${member.user.id}:`, error);
+  }
+}
+
+async function sendLevelUpAnnouncement(guild, member, levelData, config, oldLevel) {
+  try {
+    const levelUpChannel = config.levelUpChannel
+      ? guild.channels.cache.get(config.levelUpChannel)
+      : guild.systemChannel;
+
+    if (!levelUpChannel || !levelUpChannel.isTextBased()) {
+      return;
+    }
+
+    const permissions = levelUpChannel.permissionsFor(guild.members.me);
+    if (!permissions || !permissions.has(['SendMessages', 'AttachFiles'])) {
+      logger.warn(`Missing permissions to send level-up card in ${levelUpChannel.id}`);
+      return;
+    }
+
+    const message = (config.levelUpMessage || '{user} leveled up from **{oldLevel}** ➔ **{level}**!')
+      .replace(/{user}/g, member.toString())
+      .replace(/{oldLevel}/g, oldLevel)
+      .replace(/{level}/g, levelData.level)
+      .replace(/{xp}/g, levelData.xp)
+      .replace(/{xpNeeded}/g, getXpForLevel(levelData.level + 1));
+
+    const cardAttachment = await generateLevelUpCardAttachment({
+      user: member.user,
+      displayName: member.displayName,
+      oldLevel,
+      newLevel: levelData.level,
+    });
+
+    await levelUpChannel.send({
+      content: message,
+      files: cardAttachment ? [cardAttachment] : [],
+    }).catch(error => {
+      logger.error(`Failed to send level up message in channel ${levelUpChannel.id}:`, error);
+    });
+  } catch (error) {
+    logger.error('Error sending level up announcement:', error);
+  }
+}
+```[span_11](start_span)[span_11](end_span)
+
+#### E. `src/commands/Leveling/rank.js`
+```javascript
+import { SlashCommandBuilder, EmbedBuilder, MessageFlags } from 'discord.js';
+import { logger } from '../../utils/logger.js';
+import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
+import { getUserLevelData, getLevelingConfig, getXpForLevel, getLeaderboard } from '../../services/leveling/leveling.js';
+import { generateRankCardAttachment } from '../../utils/levelingCard.js';
+import { botConfig } from '../../config/bot.js';
+import { InteractionHelper } from '../../utils/interactionHelper.js';
+
+const ROYAL_COLOR = botConfig.embeds?.colors?.primary || '#6B3FA0';
+
+export default {
+  data: new SlashCommandBuilder()
+    .setName('rank')
+    .setDescription("Check your or another member's rank and level")
+    .addUserOption((option) =>
+      option
+        .setName('user')
+        .setDescription('The user to check the rank of')
+        .setRequired(false)
+    )
+    .setDMPermission(false),
+  category: 'Leveling',
+
+  async execute(interaction, config, client) {
+    await InteractionHelper.safeDefer(interaction);
+
+    const levelingConfig = await getLevelingConfig(client, interaction.guildId);
+    if (!levelingConfig?.enabled) {
+      await InteractionHelper.safeEditReply(interaction
