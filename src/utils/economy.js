@@ -1,6 +1,6 @@
 // economy.js
 
-import { getColor, getEconomyKey as getEconomyStorageKey } from './database.js';
+import { getEconomyKey as getEconomyStorageKey } from './database.js';
 import { BotConfig } from '../config/bot.js';
 import { normalizeEconomyData } from './schemas.js';
 import { logger } from './logger.js';
@@ -9,32 +9,36 @@ import { DEFAULT_ECONOMY_DATA } from './constants.js';
 import { createError, ErrorTypes, wrapServiceBoundary } from './errorHandler.js';
 
 const ECONOMY_CONFIG = BotConfig.economy || {};
+const CURRENCY_CONFIG = ECONOMY_CONFIG.currency || {};
 const BASE_BANK_CAPACITY = ECONOMY_CONFIG.baseBankCapacity || 10000;
 const BANK_CAPACITY_PER_LEVEL = ECONOMY_CONFIG.bankCapacityPerLevel || 5000;
 const DAILY_AMOUNT = ECONOMY_CONFIG.dailyAmount || 100;
 const WORK_MIN = ECONOMY_CONFIG.workMin || 10;
 const WORK_MAX = ECONOMY_CONFIG.workMax || 100;
+const ROB_SUCCESS_RATE = typeof ECONOMY_CONFIG.robSuccessRate === 'number'
+    ? ECONOMY_CONFIG.robSuccessRate
+    : 0.4;
 const COOLDOWNS = ECONOMY_CONFIG.cooldowns || {
-daily: 24 * 60 * 60 * 1000,
-work: 60 * 60 * 1000,
-crime: 2 * 60 * 60 * 1000,
-rob: 4 * 60 * 60 * 1000,
+    daily: 24 * 60 * 60 * 1000,
+    work: 60 * 60 * 1000,
+    crime: 2 * 60 * 60 * 1000,
+    rob: 4 * 60 * 60 * 1000,
 };
 
 export function getEconomyKey(guildId, userId) {
     const validGuildId = validateDiscordId(guildId, 'guildId');
     const validUserId = validateDiscordId(userId, 'userId');
-    
+
     if (!validGuildId || !validUserId) {
         throw new Error('Invalid guild ID or user ID');
     }
-    
+
     return getEconomyStorageKey(validGuildId, validUserId);
 }
 
 export function getMaxBankCapacity(userData) {
     if (!userData) return BASE_BANK_CAPACITY;
-    
+
     const bankLevel = userData.bankLevel || 0;
     let capacity = BASE_BANK_CAPACITY + (bankLevel * BANK_CAPACITY_PER_LEVEL);
 
@@ -47,13 +51,25 @@ export function getMaxBankCapacity(userData) {
 
     const bankNotes = inventory['bank_note'] || 0;
     capacity += (bankNotes * 10000);
-    
+
     return capacity;
 }
 
+export function formatCrystalAmount(amount) {
+    const safeAmount = Number(amount) || 0;
+    const symbol = (CURRENCY_CONFIG.symbol || '◈').trim();
+    return `${symbol} ${safeAmount.toLocaleString()}`.trim();
+}
+
 export function formatCurrency(amount) {
-    const currencyName = ECONOMY_CONFIG.currency?.name || 'coins';
-    return `${amount.toLocaleString()} ${currencyName}`;
+    const safeAmount = Number(amount) || 0;
+    const singular = CURRENCY_CONFIG.name || 'crystal';
+    const plural = CURRENCY_CONFIG.namePlural || `${singular}s`;
+    const unitLabel = Math.abs(safeAmount) === 1 ? singular : plural;
+    const symbol = (CURRENCY_CONFIG.symbol || '').trim();
+    const prefix = symbol ? `${symbol} ` : '';
+
+    return `${prefix}${safeAmount.toLocaleString()} ${unitLabel}`;
 }
 
 export async function getEconomyData(client, guildId, userId) {
@@ -68,7 +84,7 @@ export async function getEconomyData(client, guildId, userId) {
             ...DEFAULT_ECONOMY_DATA,
             wallet: ECONOMY_CONFIG.startingBalance ?? DEFAULT_ECONOMY_DATA.wallet,
         };
-        
+
         return normalizeEconomyData(data, defaults);
     } catch (error) {
         logger.error(`Error getting economy data for user ${userId}`, error);
@@ -94,19 +110,19 @@ export async function setEconomyData(client, guildId, userId, data) {
 
 export async function updateBalance(client, guildId, userId, options = {}) {
     const data = await getEconomyData(client, guildId, userId);
-    
+
     if (options.wallet !== undefined) {
         data.wallet = Math.max(0, (data.wallet || 0) + options.wallet);
     }
-    
+
     if (options.bank !== undefined) {
         const maxBank = getMaxBankCapacity(data);
         data.bank = Math.min(Math.max(0, (data.bank || 0) + options.bank), maxBank);
     }
-    
+
     if (options.xp !== undefined) {
         data.xp = Math.max(0, (data.xp || 0) + options.xp);
-        
+
         const xpNeeded = Math.floor(5 * Math.pow(data.level || 1, 2) + 50 * (data.level || 1) + 100);
         if (data.xp >= xpNeeded) {
             data.xp -= xpNeeded;
@@ -114,7 +130,7 @@ export async function updateBalance(client, guildId, userId, options = {}) {
             data.leveledUp = true;
         }
     }
-    
+
     await setEconomyData(client, guildId, userId, data);
     return data;
 }
@@ -124,7 +140,7 @@ export function checkCooldown(userData, action) {
     const lastUsed = userData[`last${action.charAt(0).toUpperCase() + action.slice(1)}`] || 0;
     const now = Date.now();
     const remaining = Math.max(0, (lastUsed + cooldownTime) - now);
-    
+
     return {
         onCooldown: remaining > 0,
         remaining,
@@ -134,12 +150,12 @@ export function checkCooldown(userData, action) {
 
 function formatCooldown(ms) {
     if (ms < 1000) return 'now';
-    
+
     const seconds = Math.floor(ms / 1000);
     const minutes = Math.floor(seconds / 60);
     const hours = Math.floor(minutes / 60);
     const days = Math.floor(hours / 24);
-    
+
     if (days > 0) return `${days}d ${hours % 24}h`;
     if (hours > 0) return `${hours}h ${minutes % 60}m`;
     if (minutes > 0) return `${minutes}m ${seconds % 60}s`;
@@ -149,20 +165,20 @@ function formatCooldown(ms) {
 export function getWorkReward() {
     const amount = Math.floor(Math.random() * (WORK_MAX - WORK_MIN + 1)) + WORK_MIN;
     const jobs = [
-        'worked at a fast food restaurant',
-        'worked as a programmer',
-        'worked as a construction worker',
-        'worked as a doctor',
-        'worked as a streamer',
-        'worked as a YouTuber',
-        'worked as a teacher',
-        'worked as a cashier',
-        'worked as a delivery driver',
-        'worked as a freelancer'
+        'tended the celestial lounge counter',
+        'sorted starlight archives',
+        'polishing raw crystals in the vault',
+        'hosting a late-night lounge session',
+        'tuning audio channels for the crowd',
+        'organizing weekly lounge events',
+        'cataloging member roles and badges',
+        'running crystal inventory checks',
+        'crafting custom lounge banners',
+        'keeping the lounge atmosphere smooth'
     ];
-    
+
     const job = jobs[Math.floor(Math.random() * jobs.length)];
-    
+
     return {
         amount,
         job,
@@ -175,35 +191,35 @@ export function getCrimeOutcome() {
         {
             success: true,
             amount: Math.floor(Math.random() * 200) + 50,
-            message: 'You successfully robbed a bank and got away with {amount}!' 
+            message: 'You slipped past the guards and claimed {amount}!'
         },
         {
             success: true,
             amount: Math.floor(Math.random() * 100) + 20,
-            message: 'You pickpocketed someone and stole {amount}!' 
+            message: 'You lifted a loose pouch of {amount} from the shadows!'
         },
         {
             success: true,
             amount: Math.floor(Math.random() * 150) + 30,
-            message: 'You hacked into a bank account and transferred {amount} to yourself!' 
+            message: 'You bypassed the vault lock and pocketed {amount}!'
         },
         {
             success: false,
             fine: Math.floor(Math.random() * 100) + 50,
-            message: 'You got caught and had to pay a fine of {fine}!' 
+            message: 'You were caught red-handed and paid a fine of {fine}!'
         },
         {
             success: false,
             fine: Math.floor(Math.random() * 150) + 50,
-            message: 'The police caught you! You paid {fine} to get out of jail.' 
+            message: 'Lounge security intercepted you! You paid {fine} to settle things.'
         },
         {
             success: false,
             fine: 0,
-            message: 'Your attempt failed, but you managed to escape!' 
+            message: 'Your attempt failed, but you slipped away unnoticed!'
         }
     ];
-    
+
     return outcomes[Math.floor(Math.random() * outcomes.length)];
 }
 
@@ -212,26 +228,26 @@ export function getRobOutcome(targetBalance) {
         return {
             success: false,
             amount: 0,
-            message: 'The target has no money to steal!'
+            message: 'The target has no crystals to steal!'
         };
     }
-    
-const success = Math.random() > 0.4;
-    
+
+    const success = Math.random() < ROB_SUCCESS_RATE;
+
     if (success) {
         const amount = Math.min(
-Math.floor(Math.random() * (targetBalance * 0.3)) + 1,
+            Math.floor(Math.random() * (targetBalance * 0.3)) + 1,
             targetBalance
         );
-        
+
         return {
             success: true,
             amount,
-            message: `You successfully robbed them and got away with {amount}!`
+            message: `You successfully pilfered {amount} from them!`
         };
     } else {
         const fine = Math.floor(Math.random() * 200) + 100;
-        
+
         return {
             success: false,
             amount: 0,
@@ -291,7 +307,7 @@ export const addMoney = wrapServiceBoundary(async function addMoney(client, guil
 }, {
     service: 'economy',
     operation: 'addMoney',
-    userMessage: 'Failed to add money. Please try again.',
+    userMessage: 'Failed to add crystals. Please try again.',
 });
 
 export const removeMoney = wrapServiceBoundary(async function removeMoney(client, guildId, userId, amount, type = 'wallet') {
@@ -321,7 +337,7 @@ export const removeMoney = wrapServiceBoundary(async function removeMoney(client
             throw createError(
                 'Insufficient bank funds',
                 ErrorTypes.VALIDATION,
-                `Insufficient funds in bank. You have ${userData.bank || 0}, need ${validAmount}.`,
+                `Insufficient crystals in bank. You have ${userData.bank || 0}, need ${validAmount}.`,
                 { guildId, userId, current: userData.bank || 0, required: validAmount, operation: 'removeMoney' }
             );
         }
@@ -331,7 +347,7 @@ export const removeMoney = wrapServiceBoundary(async function removeMoney(client
             throw createError(
                 'Insufficient wallet funds',
                 ErrorTypes.VALIDATION,
-                `Insufficient funds in wallet. You have ${userData.wallet || 0}, need ${validAmount}.`,
+                `Insufficient crystals in wallet. You have ${userData.wallet || 0}, need ${validAmount}.`,
                 { guildId, userId, current: userData.wallet || 0, required: validAmount, operation: 'removeMoney' }
             );
         }
@@ -346,7 +362,7 @@ export const removeMoney = wrapServiceBoundary(async function removeMoney(client
 }, {
     service: 'economy',
     operation: 'removeMoney',
-    userMessage: 'Failed to remove money. Please try again.',
+    userMessage: 'Failed to remove crystals. Please try again.',
 });
 
 export function getShopInventory() {
@@ -356,7 +372,7 @@ export function getShopInventory() {
             name: 'Fishing Rod',
             emoji: '🎣',
             price: 500,
-            description: 'Catch fish to sell for profit!',
+            description: 'Catch fish to sell for crystals!',
             type: 'tool'
         },
         {
