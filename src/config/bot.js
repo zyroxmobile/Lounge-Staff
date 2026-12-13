@@ -23,9 +23,9 @@ export const botConfig = {
     // 5 = Competing
     activities: [
       {
-        name: "Custom Status", // required by Discord API, not shown in the client
-        state: "Checking server utilities & moderation",     // this is what people actually see
-        type: 4,               // Custom
+        name: "Lounge Staff", // required by Discord API
+        state: "Tending the Lounge • Utilities & Crystals", // displayed custom status
+        type: 4, // Custom
       },
     ],
   },
@@ -61,16 +61,16 @@ export const botConfig = {
   applications: {
     // Default questions shown when someone fills out an application.
     defaultQuestions: [
-      { question: "What is your name?", required: true },
-      { question: "How old are you?", required: true },
-      { question: "Why do you want to join?", required: true },
+      { question: "What name or alias do you go by in the lounge?", required: true },
+      { question: "What is your age or general bracket?", required: true },
+      { question: "What brings you to the lounge and how would you like to contribute?", required: true },
     ],
 
     // Embed colors by application status.
     statusColors: {
-      pending: "#FFA500",
-      approved: "#00FF00",
-      denied: "#FF0000",
+      pending: "#9B59B6",
+      approved: "#57F287",
+      denied: "#ED4245",
     },
 
     // How long users must wait before submitting another application (hours).
@@ -100,48 +100,48 @@ export const botConfig = {
       success: "#57F287",
       error: "#ED4245",
       warning: "#FEE75C",
-      info: "#3498DB",
+      info: "#8E63CE",
 
       // Neutral utility colors.
       light: "#FFFFFF",
-      dark: "#202225",
+      dark: "#1E1B2E",
       gray: "#99AAB5",
 
       // Discord-style palette shortcuts.
-      blurple: "#5865F2",
+      blurple: "#6B3FA0",
       green: "#57F287",
       yellow: "#FEE75C",
-      fuchsia: "#EB459E",
+      fuchsia: "#B57EDC",
       red: "#ED4245",
       black: "#000000",
 
       // Feature-specific colors.
       giveaway: {
-        active: "#57F287",
+        active: "#9B59B6",
         ended: "#ED4245",
       },
       ticket: {
-        open: "#57F287",
-        claimed: "#FAA61A",
+        open: "#6B3FA0",
+        claimed: "#FEE75C",
         closed: "#ED4245",
         pending: "#99AAB5",
       },
-      economy: "#F1C40F",
-      birthday: "#E91E63",
-      moderation: "#9B59B6",
+      economy: "#B57EDC",
+      birthday: "#D896FF",
+      moderation: "#6B3FA0",
 
       // Ticket priority color mapping.
       priority: {
         none: "#95A5A6",
-        low: "#3498db",
-        medium: "#2ecc71",
-        high: "#f1c40f",
-        urgent: "#e74c3c",
+        low: "#8E63CE",
+        medium: "#2ECC71",
+        high: "#FEE75C",
+        urgent: "#ED4245",
       },
     },
     footer: {
       // Default footer text used in bot embeds.
-      text: "Lounge Staff",
+      text: "Lounge Staff • Celestial Lounge",
       // Footer icon URL (null = no icon).
       icon: null,
     },
@@ -193,11 +193,11 @@ export const botConfig = {
       rob: 2 * 60 * 60 * 1000,
     },
 
-    // Chance to succeed when robbing (0.4 = 40%).
+    // Chance to succeed when robbing (0.35 = 35%).
     robSuccessRate: 0.35,
 
     // Jail time after failed rob (milliseconds).
-    // 3600000 = 1 hour.
+    // 7200000 = 2 hours.
     robFailJailTime: 7200000,
   },
 
@@ -205,9 +205,7 @@ export const botConfig = {
   // SHOP SETTINGS
   // =========================
   // Add shop defaults here when needed.
-  shop: {
-
-  },
+  shop: {},
 
   // =========================
   // TICKET SYSTEM
@@ -227,23 +225,23 @@ export const botConfig = {
         label: "None",
       },
       low: {
-        emoji: "🟢",
-        color: "#2ECC71",
+        emoji: "🟣",
+        color: "#8E63CE",
         label: "Low",
       },
       medium: {
-        emoji: "🟡",
-        color: "#F1C40F",
+        emoji: "🟢",
+        color: "#2ECC71",
         label: "Medium",
       },
       high: {
-        emoji: "🔴",
-        color: "#E74C3C",
+        emoji: "🟡",
+        color: "#FEE75C",
         label: "High",
       },
       urgent: {
-        emoji: "🚨",
-        color: "#E91E63",
+        emoji: "🔴",
+        color: "#ED4245",
         label: "Urgent",
       },
     },
@@ -294,7 +292,7 @@ export const botConfig = {
     announcementChannel: null,
 
     // Timezone used to calculate birthday dates.
-    timezone: "UTC",
+    timezone: "Asia/Dhaka",
   },
 
   // =========================
@@ -302,7 +300,7 @@ export const botConfig = {
   // =========================
   verification: {
     // Message shown when posting the verification panel.
-    defaultMessage: "Click the button below to verify yourself and gain access to the server!",
+    defaultMessage: "Verify below to step into the lounge and unlock channels.",
 
     // Text on the verification button.
     defaultButtonText: "Verify",
@@ -334,8 +332,8 @@ export const botConfig = {
       criteria: {
         account_age: "Account must be older than specified days",
         server_size: "All users if server has less than 1000 members",
-        none: "All users immediately"
-      }
+        none: "All users immediately",
+      },
     },
 
     // Minimum time between verification attempts (milliseconds).
@@ -372,11 +370,11 @@ export const botConfig = {
     // Welcome template posted when a user joins.
     // Placeholders: {user}, {server}, {memberCount}
     defaultWelcomeMessage:
-      "Welcome {user} to {server}! We now have {memberCount} members!",
+      "Welcome {user} to {server} — there are now {memberCount} members in the lounge.",
     // Goodbye template posted when a user leaves.
     // Placeholders: {user}, {memberCount}
     defaultGoodbyeMessage:
-      "{user} has left the server. We now have {memberCount} members.",
+      "{user} has departed the lounge. Member count is now {memberCount}.",
     // Channel ID for welcome messages.
     defaultWelcomeChannel: null,
     // Channel ID for goodbye messages.
@@ -390,11 +388,11 @@ export const botConfig = {
     defaults: {
       // Default naming/description templates for counter entries.
       name: "{name} Counter",
-      description: "Server {name} counter",
+      description: "Lounge {name} counter",
       // Channel type used for counters (typically "voice").
       type: "voice",
       // Channel name format. `{count}` is replaced automatically.
-      channelName: "{name}-{count}",
+      channelName: "{name} • {count}",
     },
     permissions: {
       // Default denied permissions for the counter channel.
@@ -404,25 +402,25 @@ export const botConfig = {
     },
     messages: {
       // Default response messages for counter actions.
-      created: "✅ Created counter **{name}**",
-      deleted: "🗑️ Deleted counter **{name}**",
-      updated: "🔄 Updated counter **{name}**",
+      created: "✦ Created counter **{name}**",
+      deleted: "✦ Removed counter **{name}**",
+      updated: "✦ Updated counter **{name}**",
     },
     types: {
       // Built-in counter types and how each count is calculated.
       members: {
-        name: "👥 Members",
-        description: "Total members in the server",
+        name: "✦ Members",
+        description: "Total members in the lounge",
         getCount: (guild) => guild.memberCount.toString(),
       },
       bots: {
-        name: "🤖 Bots",
-        description: "Total bot accounts in the server",
+        name: "✦ Bots",
+        description: "Total bot accounts in the lounge",
         getCount: (guild) =>
           guild.members.cache.filter((m) => m.user.bot).size.toString(),
       },
       members_only: {
-        name: "👤 Humans",
+        name: "✦ Humans",
         description: "Total human members (non-bots)",
         getCount: (guild) =>
           guild.members.cache.filter((m) => !m.user.bot).size.toString(),
@@ -434,13 +432,12 @@ export const botConfig = {
   // GENERIC BOT MESSAGES
   // =========================
   messages: {
-    noPermission: "You do not have permission to use this command.",
-    cooldownActive: "Please wait {time} before using this command again.",
-    errorOccurred: "An error occurred while executing this command.",
-    missingPermissions:
-      "I am missing required permissions to perform this action.",
-    commandDisabled: "This command has been disabled.",
-    maintenanceMode: "The bot is currently in maintenance mode.",
+    noPermission: "You do not have permission to run this command.",
+    cooldownActive: "Give it {time} before using that command again.",
+    errorOccurred: "Something went wrong while running that command.",
+    missingPermissions: "I am missing the permissions needed to complete that action.",
+    commandDisabled: "That command is currently disabled.",
+    maintenanceMode: "Lounge Staff is currently in maintenance mode.",
   },
 
   // =========================
@@ -622,10 +619,8 @@ export function getDefaultApplicationQuestions() {
 }
 
 export function getColor(path, fallback = "#99AAB5") {
-  
   if (typeof path === "number") return path;
   if (typeof path === "string" && path.startsWith("#")) {
-    
     return parseInt(path.replace("#", ""), 16);
   }
   const result = path
@@ -634,7 +629,7 @@ export function getColor(path, fallback = "#99AAB5") {
       (obj, key) => (obj && obj[key] !== undefined ? obj[key] : fallback),
       botConfig.embeds.colors,
     );
-  
+
   if (typeof result === "string" && result.startsWith("#")) {
     return parseInt(result.replace("#", ""), 16);
   }
