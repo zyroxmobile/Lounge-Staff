@@ -291,7 +291,7 @@ export const botConfig = {
     defaultRole: null,
 
     // Channel ID where birthday announcements are posted.
-    announcementChannel: #1551961925154509001,
+    announcementChannel: null,
 
     // Timezone used to calculate birthday dates.
     timezone: "UTC",
