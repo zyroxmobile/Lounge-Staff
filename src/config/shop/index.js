@@ -8,7 +8,7 @@ export const shopConfig = {
     currency: currency.name,
     currencyName: currency.name,
     currencyNamePlural: currency.namePlural || `${currency.name}s`,
-    currencySymbol: currency.symbol || '💵',
+    currencySymbol: currency.symbol || '<:crystal:1581679051800580166>',
     
     categories: [
         {
