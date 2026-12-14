@@ -1,5 +1,4 @@
-import { Jimp, JimpMime } from 'jimp';
-import { loadFont } from 'jimp/fonts';
+import { Jimp, JimpMime, loadFont } from 'jimp';
 import { SANS_32_WHITE, SANS_16_WHITE } from 'jimp/fonts';
 import { AttachmentBuilder } from 'discord.js';
 import { logger } from './logger.js';
