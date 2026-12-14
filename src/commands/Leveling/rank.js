@@ -22,8 +22,133 @@ export default {
   category: 'Leveling',
 
   async execute(interaction, config, client) {
-    await InteractionHelper.safeDefer(interaction);
+    try {
+      await InteractionHelper.safeDefer(interaction);
 
-    const levelingConfig = await getLevelingConfig(client, interaction.guildId);
-    if (!levelingConfig?.enabled) {
-      await InteractionHelper.safeEditReply(interaction
+      const levelingConfig = await getLevelingConfig(client, interaction.guildId);
+      if (!levelingConfig?.enabled) {
+        await InteractionHelper.safeEditReply(interaction, {
+          embeds: [
+            new EmbedBuilder()
+              .setColor('#f1c40f')
+              .setDescription('The leveling system is currently disabled on this server.'),
+          ],
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      const targetUser = interaction.options.getUser('user') || interaction.user;
+      const member = await interaction.guild.members
+        .fetch(targetUser.id)
+        .catch(() => null);
+
+      if (!member) {
+        throw new TitanBotError(
+          `User ${targetUser.id} not found in guild`,
+          ErrorTypes.USER_INPUT,
+          'Could not find the specified user in this server.'
+        );
+      }
+
+      const userData = await getUserLevelData(client, interaction.guildId, targetUser.id);
+      const safeUserData = {
+        level: userData?.level ?? 0,
+        xp: userData?.xp ?? 0,
+        totalXp: userData?.totalXp ?? 0,
+      };
+
+      const xpNeeded = Math.max(1, getXpForLevel(safeUserData.level + 1) || 100);
+      const progress = safeUserData.xp >= 0
+        ? Math.max(0, Math.min(100, Math.floor((safeUserData.xp / xpNeeded) * 100)))
+        : 0;
+      const progressBar = createProgressBar(progress, 20);
+
+      let rank = userData?.rank ?? 0;
+      if (!rank) {
+        const leaderboard = await getLeaderboard(client, interaction.guildId, 100).catch(() => []);
+        const found = leaderboard.find((entry) => entry.userId === targetUser.id);
+        if (found?.rank) {
+          rank = found.rank;
+        }
+      }
+
+      const cardAttachment = await generateRankCardAttachment({
+        user: targetUser,
+        displayName: member.displayName,
+        level: safeUserData.level,
+        xp: safeUserData.xp,
+        xpNeeded,
+        totalXp: safeUserData.totalXp,
+        rank,
+      });
+
+      if (cardAttachment) {
+        await InteractionHelper.safeEditReply(interaction, {
+          files: [cardAttachment],
+        });
+      } else {
+        const embed = new EmbedBuilder()
+          .setTitle(`${member.displayName}'s Rank`)
+          .setThumbnail(member.displayAvatarURL({ dynamic: true }))
+          .addFields(
+            {
+              name: 'Level',
+              value: safeUserData.level.toString(),
+              inline: true,
+            },
+            {
+              name: 'XP',
+              value: `${safeUserData.xp}/${xpNeeded}`,
+              inline: true,
+            },
+            {
+              name: 'Total XP',
+              value: safeUserData.totalXp.toString(),
+              inline: true,
+            },
+            {
+              name: `Progress to Level ${safeUserData.level + 1}`,
+              value: `${progressBar} ${progress}%`,
+            }
+          )
+          .setColor(ROYAL_COLOR)
+          .setTimestamp();
+
+        await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
+      }
+
+      logger.debug(`Rank checked for user ${targetUser.id} in guild ${interaction.guildId}`);
+    } catch (error) {
+      if (error instanceof TitanBotError) {
+        await InteractionHelper.safeEditReply(interaction, {
+          embeds: [
+            new EmbedBuilder()
+              .setColor('#e74c3c')
+              .setDescription(error.userMessage || error.message),
+          ],
+          flags: MessageFlags.Ephemeral,
+        });
+        return;
+      }
+
+      logger.error('Error executing /rank command:', error);
+      await InteractionHelper.safeEditReply(interaction, {
+        embeds: [
+          new EmbedBuilder()
+            .setColor('#e74c3c')
+            .setDescription('An error occurred while fetching rank information.'),
+        ],
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+  },
+};
+
+function createProgressBar(percentage, length = 10) {
+  if (percentage < 0 || percentage > 100) {
+    percentage = Math.max(0, Math.min(100, percentage));
+  }
+  const filled = Math.round((percentage / 100) * length);
+  return '■'.repeat(filled) + '□'.repeat(length - filled);
+}
