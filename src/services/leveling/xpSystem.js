@@ -6,11 +6,8 @@ import { logEvent, EVENT_TYPES } from '../loggingService.js';
 import { formatLogLine } from '../../utils/logging/logEmbeds.js';
 import { Mutex } from '../../utils/mutex.js';
 import { wrapServiceBoundary } from '../../utils/errorHandler.js';
+import { generateLevelUpCardAttachment } from '../../utils/levelingCard.js';
 
-/**
- * Award XP to a member. Returns null when XP is skipped (disabled/invalid amount).
- * Throws on storage or unexpected failures.
- */
 export const addXp = wrapServiceBoundary(async function addXp(client, guild, member, xpToAdd) {
   const lockKey = `leveling:${guild.id}:${member.user.id}`;
   return await Mutex.runExclusive(lockKey, async () => {
@@ -25,6 +22,7 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
     }
 
     const levelData = await getUserLevelData(client, guild.id, member.user.id);
+    const initialLevel = levelData.level;
 
     levelData.xp += xpToAdd;
     levelData.totalXp += xpToAdd;
@@ -32,7 +30,6 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
 
     let xpNeededForNextLevel = getXpForLevel(levelData.level);
     let didLevelUp = false;
-    const initialLevel = levelData.level;
 
     while (levelData.xp >= xpNeededForNextLevel && levelData.level < 1000) {
       levelData.xp -= xpNeededForNextLevel;
@@ -40,7 +37,7 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
       didLevelUp = true;
       xpNeededForNextLevel = getXpForLevel(levelData.level);
 
-      logger.info(`🎉 ${member.user.tag} leveled up to level ${levelData.level} in ${guild.name}`);
+      logger.info(`✦ ${member.user.tag} leveled up to level ${levelData.level} in ${guild.name}`);
 
       if (config.roleRewards && config.roleRewards[levelData.level]) {
         await awardRoleReward(guild, member, config.roleRewards[levelData.level], levelData.level);
@@ -49,7 +46,7 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
 
     if (didLevelUp) {
       if (config.announceLevelUp) {
-        await sendLevelUpAnnouncement(guild, member, levelData, config);
+        await sendLevelUpAnnouncement(guild, member, levelData, config, initialLevel);
       }
 
       try {
@@ -61,7 +58,7 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
             title: 'Level Up',
             lines: [
               formatLogLine('Member', `${member.user.tag} (\`${member.user.id}\`)`),
-              formatLogLine('New Level', levelData.level.toString()),
+              formatLogLine('Level Transition', `${initialLevel} ➔ ${levelData.level}`),
               formatLogLine('Levels Gained', (levelData.level - initialLevel).toString()),
               formatLogLine('Total XP', levelData.totalXp.toString()),
             ],
@@ -76,6 +73,7 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
     await saveUserLevelData(client, guild.id, member.user.id, levelData);
 
     return {
+      oldLevel: initialLevel,
       level: levelData.level,
       xp: levelData.xp,
       totalXp: levelData.totalXp,
@@ -103,13 +101,13 @@ async function awardRoleReward(guild, member, roleId, level) {
     }
 
     await member.roles.add(role, `Level ${level} reward`);
-    logger.info(`✅ Awarded role ${role.name} to ${member.user.tag} for reaching level ${level}`);
+    logger.info(`✦ Awarded role ${role.name} to ${member.user.tag} for reaching level ${level}`);
   } catch (error) {
     logger.error(`Failed to award role reward to ${member.user.id}:`, error);
   }
 }
 
-async function sendLevelUpAnnouncement(guild, member, levelData, config) {
+async function sendLevelUpAnnouncement(guild, member, levelData, config, oldLevel) {
   try {
     const levelUpChannel = config.levelUpChannel
       ? guild.channels.cache.get(config.levelUpChannel)
@@ -120,18 +118,29 @@ async function sendLevelUpAnnouncement(guild, member, levelData, config) {
     }
 
     const permissions = levelUpChannel.permissionsFor(guild.members.me);
-    if (!permissions || !permissions.has(['SendMessages', 'EmbedLinks'])) {
-      logger.warn(`Missing permissions to send levelup message in ${levelUpChannel.id}`);
+    if (!permissions || !permissions.has(['SendMessages', 'AttachFiles'])) {
+      logger.warn(`Missing permissions to send level-up card in ${levelUpChannel.id}`);
       return;
     }
 
-    const message = config.levelUpMessage
+    const message = (config.levelUpMessage || '{user} leveled up from **{oldLevel}** ➔ **{level}**!')
       .replace(/{user}/g, member.toString())
+      .replace(/{oldLevel}/g, oldLevel)
       .replace(/{level}/g, levelData.level)
       .replace(/{xp}/g, levelData.xp)
       .replace(/{xpNeeded}/g, getXpForLevel(levelData.level + 1));
 
-    await levelUpChannel.send(message).catch(error => {
+    const cardAttachment = await generateLevelUpCardAttachment({
+      user: member.user,
+      displayName: member.displayName,
+      oldLevel,
+      newLevel: levelData.level,
+    });
+
+    await levelUpChannel.send({
+      content: message,
+      files: cardAttachment ? [cardAttachment] : [],
+    }).catch(error => {
       logger.error(`Failed to send level up message in channel ${levelUpChannel.id}:`, error);
     });
   } catch (error) {
