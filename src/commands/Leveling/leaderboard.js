@@ -14,6 +14,17 @@ import { generateLeaderboardCardAttachment } from '../../utils/levelingCard.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
 const PAGE_SIZE = 10;
+const MODES = ['level', 'total', 'weekly'];
+
+const MODE_LABELS = {
+  level: 'Level XP',
+  total: 'Overall XP',
+  weekly: 'XP Gained This Week',
+};
+
+function getWeeklyXpValue(entry) {
+  return Number(entry?.weeklyXp ?? entry?.weekXp ?? entry?.xpThisWeek ?? 0);
+}
 
 export default {
   data: new SlashCommandBuilder()
@@ -38,7 +49,6 @@ export default {
       return;
     }
 
-    // Use a safe limit supported by getLeaderboard (with fallback to default limit)
     let rawLeaderboard = await getLeaderboard(client, interaction.guildId, 100).catch(() => []);
     if (!Array.isArray(rawLeaderboard) || rawLeaderboard.length === 0) {
       rawLeaderboard = await getLeaderboard(client, interaction.guildId).catch(() => []);
@@ -52,15 +62,34 @@ export default {
       );
     }
 
+    const memberCache = new Map();
+    const resolveMember = async (userId) => {
+      if (memberCache.has(userId)) return memberCache.get(userId);
+      const cached = interaction.guild.members.cache.get(userId);
+      if (cached) {
+        memberCache.set(userId, cached);
+        return cached;
+      }
+      const fetched = await interaction.guild.members.fetch(userId).catch(() => null);
+      memberCache.set(userId, fetched);
+      return fetched;
+    };
+
     let page = 0;
-    let mode = 'level'; // 'level' = current level progress | 'total' = overall XP
+    let modeIndex = 0;
 
     const buildPayload = async () => {
+      const mode = MODES[modeIndex];
       const sorted = [...rawLeaderboard].sort((a, b) => {
         if (mode === 'total') {
-          const totalDiff = Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
-          if (totalDiff !== 0) return totalDiff;
+          const diff = Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
+          if (diff !== 0) return diff;
           return Number(b?.level ?? 0) - Number(a?.level ?? 0);
+        }
+        if (mode === 'weekly') {
+          const diff = getWeeklyXpValue(b) - getWeeklyXpValue(a);
+          if (diff !== 0) return diff;
+          return Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
         }
         const lvlDiff = Number(b?.level ?? 0) - Number(a?.level ?? 0);
         if (lvlDiff !== 0) return lvlDiff;
@@ -75,18 +104,28 @@ export default {
       const start = page * PAGE_SIZE;
       const slice = sorted.slice(start, start + PAGE_SIZE);
 
+      const topTotal = Math.max(1, Number(sorted[0]?.totalXp ?? sorted[0]?.xp ?? 1));
+      const topWeekly = Math.max(1, getWeeklyXpValue(sorted[0]) || 1);
+
       const enrichedRows = await Promise.all(
         slice.map(async (entry, i) => {
           const rankNum = start + i + 1;
-          const member = await interaction.guild.members.fetch(entry.userId).catch(() => null);
+          const member = await resolveMember(entry.userId);
           const lvl = Number(entry.level ?? 0);
           const curXp = Number(entry.xp ?? 0);
           const totalXp = Number(entry.totalXp ?? curXp);
+          const weeklyXp = getWeeklyXpValue(entry);
           const xpForNextLevel = Math.max(1, getXpForLevel(lvl + 1) || 100);
 
-          const topTotal = Math.max(1, Number(sorted[0]?.totalXp ?? sorted[0]?.xp ?? 1));
-          const barXp = mode === 'total' ? totalXp : curXp;
-          const barNeeded = mode === 'total' ? topTotal : xpForNextLevel;
+          let barXp = curXp;
+          let barNeeded = xpForNextLevel;
+          if (mode === 'total') {
+            barXp = totalXp;
+            barNeeded = topTotal;
+          } else if (mode === 'weekly') {
+            barXp = weeklyXp;
+            barNeeded = topWeekly;
+          }
 
           return {
             rank: rankNum,
@@ -102,6 +141,7 @@ export default {
             xpNeeded: barNeeded,
             rawXp: curXp,
             rawTotalXp: totalXp,
+            weeklyXp,
             xpForNextLevel,
           };
         })
@@ -109,7 +149,8 @@ export default {
 
       const rangeStart = start + 1;
       const rangeEnd = start + slice.length;
-      const modeLabel = mode === 'total' ? 'Overall XP' : 'Level Progress';
+      const modeLabel = MODE_LABELS[mode];
+      const nextModeLabel = MODE_LABELS[MODES[(modeIndex + 1) % MODES.length]];
 
       const cardAttachment = await generateLeaderboardCardAttachment({
         guildName: `${interaction.guild?.name || 'Server'} (${rangeStart}-${rangeEnd} • ${modeLabel})`,
@@ -129,13 +170,13 @@ export default {
           .setDisabled(page >= totalPages - 1),
         new ButtonBuilder()
           .setCustomId('lb_mode')
-          .setLabel(mode === 'level' ? 'View: Overall XP' : 'View: Level Progress')
+          .setLabel(`View: ${nextModeLabel}`)
           .setStyle(ButtonStyle.Primary)
       );
 
       if (cardAttachment) {
         return {
-          content: `Page **${page + 1}/${totalPages}** (Ranks **${rangeStart}–${rangeEnd}**) • Filter: **${modeLabel}**`,
+          content: `Page **${page + 1}/${totalPages}** (Ranks **${rangeStart}–${rangeEnd}**) • View: **${modeLabel}**`,
           files: [cardAttachment],
           embeds: [],
           components: [row],
@@ -147,7 +188,15 @@ export default {
         .setColor('#2ecc71')
         .setDescription(
           enrichedRows
-            .map((r) => `**#${r.rank}** <@${r.userId}> — Level ${r.level} • ${r.rawXp}/${r.xpForNextLevel} XP (Total: ${r.rawTotalXp})`)
+            .map((r) => {
+              if (mode === 'weekly') {
+                return `**#${r.rank}** <@${r.userId}> — **${r.weeklyXp.toLocaleString()}** weekly XP (Lvl ${r.level})`;
+              }
+              if (mode === 'total') {
+                return `**#${r.rank}** <@${r.userId}> — **${r.rawTotalXp.toLocaleString()}** Total XP (Lvl ${r.level})`;
+              }
+              return `**#${r.rank}** <@${r.userId}> — Level ${r.level} • ${r.rawXp}/${r.xpForNextLevel} XP`;
+            })
             .join('\n')
         )
         .setFooter({ text: `Page ${page + 1} of ${totalPages} • ${modeLabel}` });
@@ -160,29 +209,38 @@ export default {
 
     const collector = replyMsg.createMessageComponentCollector({
       componentType: ComponentType.Button,
-      time: 120_000,
+      time: 180_000,
     });
 
     collector.on('collect', async (btnInt) => {
-      if (btnInt.user.id !== interaction.user.id) {
-        await btnInt.reply({
-          content: 'Only the person who ran `/leaderboard` can use these controls.',
-          flags: MessageFlags.Ephemeral,
-        });
-        return;
-      }
+      try {
+        if (btnInt.user.id !== interaction.user.id) {
+          await btnInt.reply({
+            content: 'Only the person who ran `/leaderboard` can use these controls.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
 
-      if (btnInt.customId === 'lb_prev') {
-        page = Math.max(0, page - 1);
-      } else if (btnInt.customId === 'lb_next') {
-        page += 1;
-      } else if (btnInt.customId === 'lb_mode') {
-        mode = mode === 'level' ? 'total' : 'level';
-        page = 0;
-      }
+        // Acknowledge immediately so Discord never shows "didn't respond in time"
+        if (!btnInt.deferred && !btnInt.replied) {
+          await btnInt.deferUpdate();
+        }
 
-      await btnInt.deferUpdate();
-      await interaction.editReply(await buildPayload());
+        if (btnInt.customId === 'lb_prev') {
+          page = Math.max(0, page - 1);
+        } else if (btnInt.customId === 'lb_next') {
+          page += 1;
+        } else if (btnInt.customId === 'lb_mode') {
+          modeIndex = (modeIndex + 1) % MODES.length;
+          page = 0;
+        }
+
+        const payload = await buildPayload();
+        await btnInt.editReply(payload);
+      } catch (err) {
+        logger.error('Error handling leaderboard button interaction:', err);
+      }
     });
 
     collector.on('end', async () => {
