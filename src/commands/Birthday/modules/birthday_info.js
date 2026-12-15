@@ -1,13 +1,15 @@
 import { EmbedBuilder } from 'discord.js';
 import { getUserBirthday } from '../../../services/birthdayService.js';
 import { logger } from '../../../utils/logger.js';
-
 import { InteractionHelper } from '../../../utils/interactionHelper.js';
+
+const EMERALD_COLOR = '#2ECC71';
+
 export default {
     async execute(interaction, config, client) {
         await InteractionHelper.safeDefer(interaction);
 
-        const targetUser = interaction.options.getUser("user") || interaction.user;
+        const targetUser = interaction.options.getUser('user') || interaction.user;
         const userId = targetUser.id;
         const guildId = interaction.guildId;
 
@@ -15,9 +17,9 @@ export default {
 
         if (!birthdayData) {
             const embed = new EmbedBuilder()
-                .setColor(0xFF0000)
+                .setColor('#E74C3C')
                 .setTitle('No Birthday Found')
-                .setDescription(targetUser.id === interaction.user.id 
+                .setDescription(targetUser.id === interaction.user.id
                     ? "You haven't set your birthday yet. Use `/birthday set` to add it!"
                     : `${targetUser.username} hasn't set their birthday yet.`);
             return await InteractionHelper.safeEditReply(interaction, {
@@ -26,7 +28,7 @@ export default {
         }
 
         const embed = new EmbedBuilder()
-            .setColor(0x00FF00)
+            .setColor(EMERALD_COLOR)
             .setTitle('Birthday Information')
             .setDescription(`**Date:** ${birthdayData.monthName} ${birthdayData.day}\n**User:** ${targetUser.toString()}`);
 
