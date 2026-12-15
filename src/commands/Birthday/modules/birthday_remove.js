@@ -1,7 +1,9 @@
 import { EmbedBuilder } from 'discord.js';
 import { deleteBirthday } from '../../../services/birthdayService.js';
-
 import { InteractionHelper } from '../../../utils/interactionHelper.js';
+
+const EMERALD_COLOR = '#2ECC71';
+
 export default {
     async execute(interaction, config, client) {
         await InteractionHelper.safeDefer(interaction);
@@ -13,9 +15,9 @@ export default {
 
         if (result.status === 'not_found') {
             const embed = new EmbedBuilder()
-                .setColor(0xFF0000)
+                .setColor('#E74C3C')
                 .setTitle('No Birthday Found')
-                .setDescription('You don\'t have a birthday set to remove.');
+                .setDescription("You don't have a birthday set to remove.");
             await InteractionHelper.safeEditReply(interaction, {
                 embeds: [embed]
             });
@@ -23,7 +25,7 @@ export default {
         }
 
         const embed = new EmbedBuilder()
-            .setColor(0x00FF00)
+            .setColor(EMERALD_COLOR)
             .setTitle('Birthday Removed')
             .setDescription('Your birthday has been successfully removed from the server.');
         await InteractionHelper.safeEditReply(interaction, {
