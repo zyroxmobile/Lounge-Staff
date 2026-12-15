@@ -66,12 +66,19 @@ export default {
 
       let rank = Number(userData?.rank) || 0;
       if (!rank) {
-        const leaderboard = await getLeaderboard(client, interaction.guildId, 250).catch(() => []);
-        const idx = leaderboard.findIndex((entry) => entry.userId === targetUser.id);
+        const leaderboard = await getLeaderboard(client, interaction.guildId, 1000).catch(() => []);
+        const sorted = [...leaderboard].sort((a, b) => {
+          const totalA = Number(a?.totalXp ?? a?.xp ?? 0);
+          const totalB = Number(b?.totalXp ?? b?.xp ?? 0);
+          if (totalB !== totalA) return totalB - totalA;
+          return Number(b?.level ?? 0) - Number(a?.level ?? 0);
+        });
+        const idx = sorted.findIndex((entry) => entry.userId === targetUser.id);
         if (idx !== -1) {
-          rank = Number(leaderboard[idx]?.rank) || idx + 1;
+          rank = Number(sorted[idx]?.rank) || idx + 1;
         }
       }
+
 
       const cardAttachment = await generateRankCardAttachment({
         user: targetUser,
