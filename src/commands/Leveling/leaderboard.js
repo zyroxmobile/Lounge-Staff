@@ -38,7 +38,12 @@ export default {
       return;
     }
 
-    const rawLeaderboard = await getLeaderboard(client, interaction.guildId, 100000);
+    // Use a safe limit supported by getLeaderboard (with fallback to default limit)
+    let rawLeaderboard = await getLeaderboard(client, interaction.guildId, 100).catch(() => []);
+    if (!Array.isArray(rawLeaderboard) || rawLeaderboard.length === 0) {
+      rawLeaderboard = await getLeaderboard(client, interaction.guildId).catch(() => []);
+    }
+
     if (!Array.isArray(rawLeaderboard) || rawLeaderboard.length === 0) {
       throw new TitanBotError(
         'No leaderboard data found',
@@ -79,7 +84,6 @@ export default {
           const totalXp = Number(entry.totalXp ?? curXp);
           const xpForNextLevel = Math.max(1, getXpForLevel(lvl + 1) || 100);
 
-          // For Overall XP view, show bar relative to top user's totalXp so ranks compare clearly
           const topTotal = Math.max(1, Number(sorted[0]?.totalXp ?? sorted[0]?.xp ?? 1));
           const barXp = mode === 'total' ? totalXp : curXp;
           const barNeeded = mode === 'total' ? topTotal : xpForNextLevel;
