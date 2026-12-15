@@ -58,7 +58,7 @@ export default {
         totalXp: userData?.totalXp ?? 0,
       };
 
-      const xpNeeded = Math.max(1, getXpForLevel(safeUserData.level + 1) || 100);
+      const xpNeeded = Math.max(1, getXpForLevel(safeUserData.level) || 100);
       const progress = safeUserData.xp >= 0
         ? Math.max(0, Math.min(100, Math.floor((safeUserData.xp / xpNeeded) * 100)))
         : 0;
