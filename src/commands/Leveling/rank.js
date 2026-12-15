@@ -3,10 +3,9 @@ import { logger } from '../../utils/logger.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
 import { getUserLevelData, getLevelingConfig, getXpForLevel, getLeaderboard } from '../../services/leveling/leveling.js';
 import { generateRankCardAttachment } from '../../utils/levelingCard.js';
-import { botConfig } from '../../config/bot.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
-const ROYAL_COLOR = botConfig.embeds?.colors?.primary || '#6B3FA0';
+const EMERALD_COLOR = '#2ECC71';
 
 export default {
   data: new SlashCommandBuilder()
@@ -31,6 +30,7 @@ export default {
           embeds: [
             new EmbedBuilder()
               .setColor('#f1c40f')
+              .setTitle('Leveling Disabled')
               .setDescription('The leveling system is currently disabled on this server.'),
           ],
           flags: MessageFlags.Ephemeral,
@@ -95,7 +95,16 @@ export default {
       });
 
       if (cardAttachment) {
+        const fileName = cardAttachment.name || 'rank-card.png';
+        cardAttachment.setName(fileName);
+
+        const embed = new EmbedBuilder()
+          .setColor(EMERALD_COLOR)
+          .setTitle(`${member.displayName}'s Rank Card`)
+          .setImage(`attachment://${fileName}`);
+
         await InteractionHelper.safeEditReply(interaction, {
+          embeds: [embed],
           files: [cardAttachment],
         });
       } else {
@@ -123,8 +132,7 @@ export default {
               value: `${progressBar} ${progress}%`,
             }
           )
-          .setColor(ROYAL_COLOR)
-          .setTimestamp();
+          .setColor(EMERALD_COLOR);
 
         await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
       }
@@ -136,6 +144,7 @@ export default {
           embeds: [
             new EmbedBuilder()
               .setColor('#e74c3c')
+              .setTitle('Rank Error')
               .setDescription(error.userMessage || error.message),
           ],
           flags: MessageFlags.Ephemeral,
@@ -148,6 +157,7 @@ export default {
         embeds: [
           new EmbedBuilder()
             .setColor('#e74c3c')
+            .setTitle('Rank Error')
             .setDescription('An error occurred while fetching rank information.'),
         ],
         flags: MessageFlags.Ephemeral,
