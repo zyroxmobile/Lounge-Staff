@@ -2,8 +2,10 @@ import { EmbedBuilder } from 'discord.js';
 import { getAllBirthdays } from '../../../services/birthdayService.js';
 import { deleteBirthday } from '../../../utils/database.js';
 import { logger } from '../../../utils/logger.js';
-
 import { InteractionHelper } from '../../../utils/interactionHelper.js';
+
+const EMERALD_COLOR = '#2ECC71';
+
 export default {
     async execute(interaction, config, client) {
         await InteractionHelper.safeDefer(interaction);
@@ -14,7 +16,7 @@ export default {
 
         if (sortedBirthdays.length === 0) {
             const embed = new EmbedBuilder()
-                .setColor(0xFF0000)
+                .setColor('#E74C3C')
                 .setTitle('No Birthdays')
                 .setDescription('No birthdays have been set in this server yet.');
             return await InteractionHelper.safeEditReply(interaction, {
@@ -46,7 +48,7 @@ export default {
 
         if (displayIndex === 0) {
             const embed = new EmbedBuilder()
-                .setColor(0xFF0000)
+                .setColor('#E74C3C')
                 .setTitle('No Birthdays')
                 .setDescription('No birthdays have been set by current server members.');
             return await InteractionHelper.safeEditReply(interaction, {
@@ -57,7 +59,7 @@ export default {
         birthdayList = `**${displayIndex} birthday${displayIndex !== 1 ? 's' : ''} in ${interaction.guild.name}**\n\n` + birthdayList;
 
         const embed = new EmbedBuilder()
-            .setColor(0x00FF00)
+            .setColor(EMERALD_COLOR)
             .setTitle('Server Birthdays')
             .setDescription(`${birthdayList}\n\nTotal: ${displayIndex} birthday${displayIndex !== 1 ? 's' : ''}`);
 
