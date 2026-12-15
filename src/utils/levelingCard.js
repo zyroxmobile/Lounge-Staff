@@ -9,10 +9,11 @@ const THEME = {
   panelAlt: '#1E2C28',
   accent: '#2ECC71',
   royal: '#8E54E9',
+  mutedBorder: '#3B544B',
   gold: '#F5C542',
   silver: '#CBD5E1',
   bronze: '#D9824A',
-  track: '#273832',
+  track: '#25352F',
   border: '#2A3E37',
 };
 
@@ -103,6 +104,17 @@ function drawPanelFrame(card, x, y, w, h, fillHex, borderHex) {
   card.composite(right, x + w - 2, y);
 }
 
+function drawProgressBar(card, x, y, w, h, pct, fillHex) {
+  card.composite(new Jimp({ width: w, height: h, color: hexToRgbaInt(THEME.track) }), x, y);
+  const clamped = Math.max(0, Math.min(100, Number(pct) || 0));
+  if (clamped > 0) {
+    // Ensure small percentages (like 1%–4%) stay clearly visible on dark backgrounds
+    const rawW = Math.round((clamped / 100) * w);
+    const fillW = Math.max(8, Math.min(w, rawW));
+    card.composite(new Jimp({ width: fillW, height: h, color: hexToRgbaInt(fillHex) }), x, y);
+  }
+}
+
 async function fetchAvatarJimp(user, size = 128) {
   try {
     if (!user?.displayAvatarURL) return null;
@@ -126,7 +138,6 @@ export async function generateRankCardAttachment({ user, displayName, level, xp,
 
     drawPanelFrame(card, 12, 12, width - 24, height - 24, THEME.panel, THEME.border);
 
-    // Slim royal + emerald top accent line (no heavy solid side block)
     const emeraldBar = new Jimp({ width: 420, height: 4, color: hexToRgbaInt(THEME.accent) });
     const royalBar = new Jimp({ width: width - 24 - 420, height: 4, color: hexToRgbaInt(THEME.royal) });
     card.composite(emeraldBar, 12, 12);
@@ -158,24 +169,23 @@ export async function generateRankCardAttachment({ user, displayName, level, xp,
       text: `Level ${level ?? 0}   |   XP: ${formatCompact(xp)} / ${formatCompact(safeNeeded)}   |   Total: ${formatCompact(totalXp)}`
     });
 
-    const barX = 204;
-    const barY = 148;
-    const barW = 420;
-    const barH = 20;
+    drawProgressBar(card, 204, 148, 410, 20, pct, THEME.accent);
+    card.print({ font: bodyFont, x: 204, y: 178, text: `Progress: ${pct}%` });
 
-    card.composite(new Jimp({ width: barW, height: barH, color: hexToRgbaInt(THEME.track) }), barX, barY);
-    const fillW = Math.max(0, Math.round((pct / 100) * barW));
-    if (fillW > 0) {
-      card.composite(new Jimp({ width: fillW, height: barH, color: hexToRgbaInt(THEME.accent) }), barX, barY);
-    }
+    const rankNum = Number(rank);
+    if (rankNum > 0) {
+      const rankColor =
+        rankNum === 1 ? THEME.gold : rankNum === 2 ? THEME.silver : rankNum === 3 ? THEME.bronze : THEME.royal;
+      const boxW = 136;
+      const boxH = 92;
+      const boxX = width - boxW - 32;
+      const boxY = 72;
 
-    card.print({ font: bodyFont, x: barX, y: 178, text: `Progress: ${pct}%` });
-
-    if (rank && rank > 0) {
-      const rankColor = rank === 1 ? THEME.gold : rank === 2 ? THEME.silver : rank === 3 ? THEME.bronze : THEME.royal;
-      drawPanelFrame(card, width - 156, 72, 124, 92, THEME.panelAlt, rankColor);
-      card.print({ font: bodyFont, x: width - 122, y: 84, text: 'RANK' });
-      card.print({ font: titleFont, x: width - 134, y: 112, text: `#${rank}` });
+      drawPanelFrame(card, boxX, boxY, boxW, boxH, THEME.panelAlt, rankColor);
+      card.print({ font: bodyFont, x: boxX + 42, y: boxY + 12, text: 'RANK' });
+      const rankLabel = `#${rankNum}`;
+      const textOffset = rankLabel.length >= 4 ? 18 : 28;
+      card.print({ font: titleFont, x: boxX + textOffset, y: boxY + 38, text: rankLabel });
     }
 
     const buffer = await card.getBuffer(JimpMime.png);
@@ -224,9 +234,13 @@ export async function generateLevelUpCardAttachment({ user, displayName, oldLeve
       text: `${safeName}  |  Lounge Staff`
     });
 
-    drawPanelFrame(card, width - 168, 66, 136, 76, THEME.panelAlt, THEME.gold);
-    card.print({ font: bodyFont, x: width - 144, y: 78, text: 'NEW LVL' });
-    card.print({ font: titleFont, x: width - 134, y: 102, text: `${endLvl}` });
+    const boxW = 136;
+    const boxH = 76;
+    const boxX = width - boxW - 32;
+    const boxY = 66;
+    drawPanelFrame(card, boxX, boxY, boxW, boxH, THEME.panelAlt, THEME.gold);
+    card.print({ font: bodyFont, x: boxX + 34, y: boxY + 12, text: 'NEW LVL' });
+    card.print({ font: titleFont, x: boxX + 42, y: boxY + 36, text: `${endLvl}` });
 
     const buffer = await card.getBuffer(JimpMime.png);
     return new AttachmentBuilder(buffer, { name: 'level-up.png' });
@@ -265,11 +279,13 @@ export async function generateLeaderboardCardAttachment({ guildName, entries }) 
       const y = headerHeight + padding + i * (rowHeight + rowGap);
 
       const badgeColor =
-        rankNum === 1 ? THEME.gold : rankNum === 2 ? THEME.silver : rankNum === 3 ? THEME.bronze : THEME.border;
+        rankNum === 1 ? THEME.gold : rankNum === 2 ? THEME.silver : rankNum === 3 ? THEME.bronze : THEME.mutedBorder;
+      const barFillColor =
+        rankNum === 1 ? THEME.gold : rankNum === 2 ? THEME.silver : rankNum === 3 ? THEME.bronze : THEME.accent;
 
       drawPanelFrame(card, 24, y, width - 48, rowHeight, THEME.panelAlt, badgeColor);
 
-      const rankTag = rankNum === 1 ? '#1' : rankNum === 2 ? '#2' : rankNum === 3 ? '#3' : `#${rankNum}`;
+      const rankTag = `#${rankNum}`;
       card.print({ font: bodyFont, x: 38, y: y + 24, text: rankTag });
 
       const avatarSize = 44;
@@ -288,16 +304,7 @@ export async function generateLeaderboardCardAttachment({ guildName, entries }) 
 
       const needed = Math.max(1, Number(entry.xpNeeded) || 100);
       const pct = Math.max(0, Math.min(100, Math.floor(((Number(entry.xp) || 0) / needed) * 100)));
-      const barX = 420;
-      const barY = y + 25;
-      const barW = 190;
-      const barH = 14;
-
-      card.composite(new Jimp({ width: barW, height: barH, color: hexToRgbaInt(THEME.track) }), barX, barY);
-      const fillW = Math.max(0, Math.round((pct / 100) * barW));
-      if (fillW > 0) {
-        card.composite(new Jimp({ width: fillW, height: barH, color: badgeColor }), barX, barY);
-      }
+      drawProgressBar(card, 420, y + 24, 190, 16, pct, barFillColor);
 
       card.print({
         font: bodyFont,
