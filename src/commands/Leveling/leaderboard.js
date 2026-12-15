@@ -19,6 +19,7 @@ import {
 import { generateLeaderboardCardAttachment } from '../../utils/levelingCard.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
+const EMERALD_COLOR = '#2ECC71';
 const PAGE_SIZE = 10;
 const MODES = ['level', 'total', 'weekly'];
 const SESSION_TTL_MS = 10 * 60 * 1000;
@@ -126,16 +127,26 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, modeIndex
 
   let payload;
   if (cardAttachment) {
+    const fileName = cardAttachment.name || 'leaderboard-card.png';
+    cardAttachment.setName(fileName);
+
+    const embed = new EmbedBuilder()
+      .setColor(EMERALD_COLOR)
+      .setTitle(`${guild?.name || 'Server'} Leaderboard`)
+      .setDescription(`Page **${safePage + 1}/${totalPages}** (Ranks **${rangeStart}–${rangeEnd}**) • View: **${modeLabel}**`)
+      .setImage(`attachment://${fileName}`)
+      .setFooter({ text: `Page ${safePage + 1} of ${totalPages}` });
+
     payload = {
-      content: `Page **${safePage + 1}/${totalPages}** (Ranks **${rangeStart}–${rangeEnd}**) • View: **${modeLabel}**`,
+      content: null,
       files: [cardAttachment],
-      embeds: [],
+      embeds: [embed],
       components: [row],
     };
   } else {
     const embed = new EmbedBuilder()
       .setTitle(`Level Leaderboard (${rangeStart}–${rangeEnd})`)
-      .setColor('#2ecc71')
+      .setColor(EMERALD_COLOR)
       .setDescription(
         enrichedRows
           .map((r) => {
@@ -149,7 +160,7 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, modeIndex
           })
           .join('\n')
       )
-      .setFooter({ text: `Page ${safePage + 1} of ${totalPages} • ${modeLabel}` });
+      .setFooter({ text: `Page ${safePage + 1} of ${totalPages}` });
 
     payload = { content: null, files: [], embeds: [embed], components: [row] };
   }
@@ -172,13 +183,17 @@ function ensureLeaderboardButtonListener(client) {
     try {
       if (btnInt.user.id !== session.ownerId) {
         await btnInt.reply({
-          content: 'Only the person who ran `/leaderboard` can use these controls.',
+          embeds: [
+            new EmbedBuilder()
+              .setColor('#e74c3c')
+              .setTitle('Restricted Controls')
+              .setDescription('Only the person who ran `/leaderboard` can use these controls.'),
+          ],
           flags: MessageFlags.Ephemeral,
         });
         return;
       }
 
-      // Defer immediately so slow image builds never trigger "didn't respond in time"
       if (!btnInt.deferred && !btnInt.replied) {
         await btnInt.deferUpdate();
       }
@@ -226,6 +241,7 @@ export default {
         embeds: [
           new EmbedBuilder()
             .setColor('#f1c40f')
+            .setTitle('Leveling Disabled')
             .setDescription('The leveling system is currently disabled on this server.'),
         ],
         flags: MessageFlags.Ephemeral,
