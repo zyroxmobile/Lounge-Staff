@@ -1,5 +1,6 @@
 // xpSystem.js
 
+import { EmbedBuilder } from 'discord.js';
 import { logger } from '../../utils/logger.js';
 import { getLevelingConfig, getXpForLevel, getUserLevelData, saveUserLevelData } from './leveling.js';
 import { logEvent, EVENT_TYPES } from '../loggingService.js';
@@ -7,6 +8,8 @@ import { formatLogLine } from '../../utils/logging/logEmbeds.js';
 import { Mutex } from '../../utils/mutex.js';
 import { wrapServiceBoundary } from '../../utils/errorHandler.js';
 import { generateLevelUpCardAttachment } from '../../utils/levelingCard.js';
+
+const EMERALD_COLOR = '#2ECC71';
 
 export const addXp = wrapServiceBoundary(async function addXp(client, guild, member, xpToAdd) {
   const lockKey = `leveling:${guild.id}:${member.user.id}`;
@@ -105,7 +108,6 @@ async function syncHighestRoleReward(guild, member, roleRewards, currentLevel) {
     const highestEntry = earnedEntries.length > 0 ? earnedEntries[earnedEntries.length - 1] : null;
     const highestRoleId = highestEntry ? highestEntry.roleId : null;
 
-    // Remove any configured level-up roles lower than the highest earned role
     for (const entry of entries) {
       if (entry.roleId !== highestRoleId && member.roles.cache.has(entry.roleId)) {
         const oldRole = guild.roles.cache.get(entry.roleId);
@@ -118,7 +120,6 @@ async function syncHighestRoleReward(guild, member, roleRewards, currentLevel) {
       }
     }
 
-    // Award only the highest unlocked role for the member's current level
     if (highestEntry) {
       const highestRole = guild.roles.cache.get(highestEntry.roleId);
       if (!highestRole) {
@@ -152,12 +153,13 @@ async function sendLevelUpAnnouncement(guild, member, levelData, config, oldLeve
       return;
     }
 
+    const nextXp = getXpForLevel(levelData.level + 1);
     const message = (config.levelUpMessage || '{user} leveled up from **{oldLevel}** ➔ **{level}**!')
       .replace(/{user}/g, member.toString())
       .replace(/{oldLevel}/g, oldLevel)
       .replace(/{level}/g, levelData.level)
       .replace(/{xp}/g, levelData.xp)
-      .replace(/{xpNeeded}/g, getXpForLevel(levelData.level + 1));
+      .replace(/{xpNeeded}/g, nextXp);
 
     const cardAttachment = await generateLevelUpCardAttachment({
       user: member.user,
@@ -166,8 +168,20 @@ async function sendLevelUpAnnouncement(guild, member, levelData, config, oldLeve
       newLevel: levelData.level,
     });
 
+    const embed = new EmbedBuilder()
+      .setColor(EMERALD_COLOR)
+      .setTitle('Level Up')
+      .setDescription(message)
+      .setThumbnail(member.user.displayAvatarURL({ extension: 'png', size: 128 }));
+
+    if (cardAttachment) {
+      const fileName = cardAttachment.name || 'levelup-card.png';
+      cardAttachment.setName(fileName);
+      embed.setImage(`attachment://${fileName}`);
+    }
+
     await levelUpChannel.send({
-      content: message,
+      embeds: [embed],
       files: cardAttachment ? [cardAttachment] : [],
     }).catch(error => {
       logger.error(`Failed to send level up message in channel ${levelUpChannel.id}:`, error);
