@@ -49,9 +49,17 @@ export default {
       return;
     }
 
-    let rawLeaderboard = await getLeaderboard(client, interaction.guildId, 100).catch(() => []);
-    if (!Array.isArray(rawLeaderboard) || rawLeaderboard.length === 0) {
-      rawLeaderboard = await getLeaderboard(client, interaction.guildId).catch(() => []);
+    let rawLeaderboard = [];
+    for (const args of [[client, interaction.guildId, 100], [client, interaction.guildId, 50], [client, interaction.guildId]]) {
+      try {
+        const res = await getLeaderboard(...args);
+        if (Array.isArray(res) && res.length > 0) {
+          rawLeaderboard = res;
+          break;
+        }
+      } catch (err) {
+        logger.debug('getLeaderboard attempt failed:', err?.message || err);
+      }
     }
 
     if (!Array.isArray(rawLeaderboard) || rawLeaderboard.length === 0) {
@@ -62,21 +70,22 @@ export default {
       );
     }
 
-    const memberCache = new Map();
-    const resolveMember = async (userId) => {
-      if (memberCache.has(userId)) return memberCache.get(userId);
-      const cached = interaction.guild.members.cache.get(userId);
-      if (cached) {
-        memberCache.set(userId, cached);
-        return cached;
-      }
-      const fetched = await interaction.guild.members.fetch(userId).catch(() => null);
-      memberCache.set(userId, fetched);
-      return fetched;
-    };
-
     let page = 0;
     let modeIndex = 0;
+
+    const resolveCachedMember = (userId) => {
+      const id = String(userId);
+      const member = interaction.guild?.members?.cache?.get(id) || null;
+      const user = member?.user || client?.users?.cache?.get(id) || null;
+      return {
+        member,
+        user: user || {
+          id,
+          username: `member_${id.slice(-4)}`,
+          displayAvatarURL: () => null,
+        },
+      };
+    };
 
     const buildPayload = async () => {
       const mode = MODES[modeIndex];
@@ -107,45 +116,39 @@ export default {
       const topTotal = Math.max(1, Number(sorted[0]?.totalXp ?? sorted[0]?.xp ?? 1));
       const topWeekly = Math.max(1, getWeeklyXpValue(sorted[0]) || 1);
 
-      const enrichedRows = await Promise.all(
-        slice.map(async (entry, i) => {
-          const rankNum = start + i + 1;
-          const member = await resolveMember(entry.userId);
-          const lvl = Number(entry.level ?? 0);
-          const curXp = Number(entry.xp ?? 0);
-          const totalXp = Number(entry.totalXp ?? curXp);
-          const weeklyXp = getWeeklyXpValue(entry);
-          const xpForNextLevel = Math.max(1, getXpForLevel(lvl + 1) || 100);
+      const enrichedRows = slice.map((entry, i) => {
+        const rankNum = start + i + 1;
+        const { member, user } = resolveCachedMember(entry.userId);
+        const lvl = Number(entry.level ?? 0);
+        const curXp = Number(entry.xp ?? 0);
+        const totalXp = Number(entry.totalXp ?? curXp);
+        const weeklyXp = getWeeklyXpValue(entry);
+        const xpForNextLevel = Math.max(1, getXpForLevel(lvl + 1) || 100);
 
-          let barXp = curXp;
-          let barNeeded = xpForNextLevel;
-          if (mode === 'total') {
-            barXp = totalXp;
-            barNeeded = topTotal;
-          } else if (mode === 'weekly') {
-            barXp = weeklyXp;
-            barNeeded = topWeekly;
-          }
+        let barXp = curXp;
+        let barNeeded = xpForNextLevel;
+        if (mode === 'total') {
+          barXp = totalXp;
+          barNeeded = topTotal;
+        } else if (mode === 'weekly') {
+          barXp = weeklyXp;
+          barNeeded = topWeekly;
+        }
 
-          return {
-            rank: rankNum,
-            userId: entry.userId,
-            user: member?.user || {
-              id: entry.userId,
-              username: `user_${String(entry.userId).slice(-4)}`,
-              displayAvatarURL: () => null,
-            },
-            displayName: member?.displayName || null,
-            level: lvl,
-            xp: barXp,
-            xpNeeded: barNeeded,
-            rawXp: curXp,
-            rawTotalXp: totalXp,
-            weeklyXp,
-            xpForNextLevel,
-          };
-        })
-      );
+        return {
+          rank: rankNum,
+          userId: entry.userId,
+          user,
+          displayName: member?.displayName || user?.globalName || user?.username || null,
+          level: lvl,
+          xp: barXp,
+          xpNeeded: barNeeded,
+          rawXp: curXp,
+          rawTotalXp: totalXp,
+          weeklyXp,
+          xpForNextLevel,
+        };
+      });
 
       const rangeStart = start + 1;
       const rangeEnd = start + slice.length;
@@ -222,11 +225,6 @@ export default {
           return;
         }
 
-        // Acknowledge immediately so Discord never shows "didn't respond in time"
-        if (!btnInt.deferred && !btnInt.replied) {
-          await btnInt.deferUpdate();
-        }
-
         if (btnInt.customId === 'lb_prev') {
           page = Math.max(0, page - 1);
         } else if (btnInt.customId === 'lb_next') {
@@ -236,6 +234,7 @@ export default {
           page = 0;
         }
 
+        await btnInt.deferUpdate();
         const payload = await buildPayload();
         await btnInt.editReply(payload);
       } catch (err) {
