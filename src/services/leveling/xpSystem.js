@@ -38,13 +38,13 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
       xpNeededForNextLevel = getXpForLevel(levelData.level);
 
       logger.info(`✦ ${member.user.tag} leveled up to level ${levelData.level} in ${guild.name}`);
-
-      if (config.roleRewards && config.roleRewards[levelData.level]) {
-        await awardRoleReward(guild, member, config.roleRewards[levelData.level], levelData.level);
-      }
     }
 
     if (didLevelUp) {
+      if (config.roleRewards) {
+        await syncHighestRoleReward(guild, member, config.roleRewards, levelData.level);
+      }
+
       if (config.announceLevelUp) {
         await sendLevelUpAnnouncement(guild, member, levelData, config, initialLevel);
       }
@@ -87,23 +87,52 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
   userMessage: 'Failed to award XP. Please try again.',
 });
 
-async function awardRoleReward(guild, member, roleId, level) {
+async function syncHighestRoleReward(guild, member, roleRewards, currentLevel) {
   try {
-    const role = guild.roles.cache.get(roleId);
+    const entries = Object.entries(roleRewards)
+      .map(([reqLevel, roleId]) => ({
+        reqLevel: Number(reqLevel),
+        roleId: String(roleId),
+      }))
+      .filter(entry => Number.isFinite(entry.reqLevel) && entry.roleId)
+      .sort((a, b) => a.reqLevel - b.reqLevel);
 
-    if (!role) {
-      logger.warn(`Role ${roleId} not found for level ${level} reward in guild ${guild.id}`);
+    if (entries.length === 0) {
       return;
     }
 
-    if (member.roles.cache.has(roleId)) {
-      return;
+    const earnedEntries = entries.filter(entry => entry.reqLevel <= currentLevel);
+    const highestEntry = earnedEntries.length > 0 ? earnedEntries[earnedEntries.length - 1] : null;
+    const highestRoleId = highestEntry ? highestEntry.roleId : null;
+
+    // Remove any configured level-up roles lower than the highest earned role
+    for (const entry of entries) {
+      if (entry.roleId !== highestRoleId && member.roles.cache.has(entry.roleId)) {
+        const oldRole = guild.roles.cache.get(entry.roleId);
+        await member.roles.remove(entry.roleId, `Replaced by higher level reward at level ${currentLevel}`).catch(err => {
+          logger.warn(`Could not remove lower level role ${entry.roleId} from ${member.user.id}:`, err.message);
+        });
+        if (oldRole) {
+          logger.info(`✦ Removed lower role ${oldRole.name} from ${member.user.tag} (level ${currentLevel})`);
+        }
+      }
     }
 
-    await member.roles.add(role, `Level ${level} reward`);
-    logger.info(`✦ Awarded role ${role.name} to ${member.user.tag} for reaching level ${level}`);
+    // Award only the highest unlocked role for the member's current level
+    if (highestEntry) {
+      const highestRole = guild.roles.cache.get(highestEntry.roleId);
+      if (!highestRole) {
+        logger.warn(`Role ${highestEntry.roleId} not found for level ${highestEntry.reqLevel} reward in guild ${guild.id}`);
+        return;
+      }
+
+      if (!member.roles.cache.has(highestEntry.roleId)) {
+        await member.roles.add(highestRole, `Level ${highestEntry.reqLevel} highest reward (at level ${currentLevel})`);
+        logger.info(`✦ Awarded highest role ${highestRole.name} to ${member.user.tag} for level ${currentLevel}`);
+      }
+    }
   } catch (error) {
-    logger.error(`Failed to award role reward to ${member.user.id}:`, error);
+    logger.error(`Failed to sync role rewards for ${member.user.id}:`, error);
   }
 }
 
