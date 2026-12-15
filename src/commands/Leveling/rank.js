@@ -58,18 +58,18 @@ export default {
         totalXp: userData?.totalXp ?? 0,
       };
 
-      const xpNeeded = Math.max(1, getXpForLevel(safeUserData.level) || 100);
+      const xpNeeded = Math.max(1, getXpForLevel(safeUserData.level + 1) || 100);
       const progress = safeUserData.xp >= 0
         ? Math.max(0, Math.min(100, Math.floor((safeUserData.xp / xpNeeded) * 100)))
         : 0;
       const progressBar = createProgressBar(progress, 20);
 
-      let rank = userData?.rank ?? 0;
+      let rank = Number(userData?.rank) || 0;
       if (!rank) {
-        const leaderboard = await getLeaderboard(client, interaction.guildId, 100).catch(() => []);
-        const found = leaderboard.find((entry) => entry.userId === targetUser.id);
-        if (found?.rank) {
-          rank = found.rank;
+        const leaderboard = await getLeaderboard(client, interaction.guildId, 250).catch(() => []);
+        const idx = leaderboard.findIndex((entry) => entry.userId === targetUser.id);
+        if (idx !== -1) {
+          rank = Number(leaderboard[idx]?.rank) || idx + 1;
         }
       }
 
