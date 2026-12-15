@@ -66,7 +66,10 @@ export default {
 
       let rank = Number(userData?.rank) || 0;
       if (!rank) {
-        const leaderboard = await getLeaderboard(client, interaction.guildId, 100000).catch(() => []);
+        let leaderboard = await getLeaderboard(client, interaction.guildId, 100).catch(() => []);
+        if (!Array.isArray(leaderboard) || leaderboard.length === 0) {
+          leaderboard = await getLeaderboard(client, interaction.guildId).catch(() => []);
+        }
         const sorted = [...leaderboard].sort((a, b) => {
           const totalA = Number(a?.totalXp ?? a?.xp ?? 0);
           const totalB = Number(b?.totalXp ?? b?.xp ?? 0);
