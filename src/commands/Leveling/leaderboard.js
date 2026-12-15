@@ -8,14 +8,20 @@ import {
 } from 'discord.js';
 import { logger } from '../../utils/logger.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
-import { getLeaderboard, getLevelingConfig, getXpForLevel } from '../../services/leveling/leveling.js';
+import { getLevelingConfig, getXpForLevel } from '../../services/leveling/leveling.js';
+import {
+  getLeaderboardRowsFromCache,
+  getSortedLeaderboard,
+  getWeeklyXpValue,
+  getCachedPageCard,
+  setCachedPageCard,
+} from '../../services/leveling/leaderboardCache.js';
 import { generateLeaderboardCardAttachment } from '../../utils/levelingCard.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
 const PAGE_SIZE = 10;
 const MODES = ['level', 'total', 'weekly'];
-const CACHE_TTL_MS = 5 * 60 * 1000;
-const MAX_CACHE_ENTRIES = 40;
+const SESSION_TTL_MS = 10 * 60 * 1000;
 
 const MODE_LABELS = {
   level: 'Level XP',
@@ -23,58 +29,8 @@ const MODE_LABELS = {
   weekly: 'XP Gained This Week',
 };
 
-// In-memory caches: guild leaderboard data & rendered page payloads
-const guildBoardCache = new Map();
-const pagePayloadCache = new Map();
 const activeSessions = new Map();
 let buttonListenerAttached = false;
-
-function getWeeklyXpValue(entry) {
-  return Number(entry?.weeklyXp ?? entry?.weekXp ?? entry?.xpThisWeek ?? 0);
-}
-
-function setBoundedCache(map, key, value) {
-  if (map.size >= MAX_CACHE_ENTRIES) {
-    const oldestKey = map.keys().next().value;
-    map.delete(oldestKey);
-  }
-  map.set(key, value);
-}
-
-async function fetchGuildLeaderboardCached(client, guildId) {
-  const now = Date.now();
-  const existing = guildBoardCache.get(guildId);
-  if (existing && now - existing.ts < 30_000 && Array.isArray(existing.rows) && existing.rows.length > 0) {
-    return existing.rows;
-  }
-
-  for (const args of [
-    [client, guildId, 100],
-    [client, guildId, 50],
-    [client, guildId],
-  ]) {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const res = await getLeaderboard(...args);
-        if (Array.isArray(res) && res.length > 0) {
-          guildBoardCache.set(guildId, { rows: res, ts: now });
-          return res;
-        }
-      } catch (err) {
-        logger.debug('getLeaderboard attempt failed:', err?.message || err);
-      }
-      if (attempt === 0) {
-        await new Promise((r) => setTimeout(r, 150));
-      }
-    }
-  }
-
-  if (existing && Array.isArray(existing.rows) && existing.rows.length > 0) {
-    return existing.rows;
-  }
-
-  return [];
-}
 
 function resolveCachedMember(guild, client, userId) {
   const id = String(userId);
@@ -92,32 +48,14 @@ function resolveCachedMember(guild, client, userId) {
 
 async function buildPagePayload({ guild, client, rawLeaderboard, page, modeIndex, signature }) {
   const mode = MODES[modeIndex];
-  const sorted = [...rawLeaderboard].sort((a, b) => {
-    if (mode === 'total') {
-      const diff = Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
-      if (diff !== 0) return diff;
-      return Number(b?.level ?? 0) - Number(a?.level ?? 0);
-    }
-    if (mode === 'weekly') {
-      const diff = getWeeklyXpValue(b) - getWeeklyXpValue(a);
-      if (diff !== 0) return diff;
-      return Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
-    }
-    const lvlDiff = Number(b?.level ?? 0) - Number(a?.level ?? 0);
-    if (lvlDiff !== 0) return lvlDiff;
-    const xpDiff = Number(b?.xp ?? 0) - Number(a?.xp ?? 0);
-    if (xpDiff !== 0) return xpDiff;
-    return Number(b?.totalXp ?? 0) - Number(a?.totalXp ?? 0);
-  });
-
+  const sorted = getSortedLeaderboard(rawLeaderboard, mode);
   const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
   const cacheKey = `${guild.id}:${mode}:${safePage}:${signature}`;
-  const now = Date.now();
 
-  const cached = pagePayloadCache.get(cacheKey);
-  if (cached && now - cached.ts < CACHE_TTL_MS) {
-    return { payload: cached.payload, page: safePage, totalPages };
+  const hit = getCachedPageCard(cacheKey);
+  if (hit) {
+    return { payload: hit, page: safePage, totalPages };
   }
 
   const start = safePage * PAGE_SIZE;
@@ -216,7 +154,7 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, modeIndex
     payload = { content: null, files: [], embeds: [embed], components: [row] };
   }
 
-  setBoundedCache(pagePayloadCache, cacheKey, { payload, ts: now });
+  setCachedPageCard(cacheKey, payload);
   return { payload, page: safePage, totalPages };
 }
 
@@ -240,6 +178,11 @@ function ensureLeaderboardButtonListener(client) {
         return;
       }
 
+      // Defer immediately so slow image builds never trigger "didn't respond in time"
+      if (!btnInt.deferred && !btnInt.replied) {
+        await btnInt.deferUpdate();
+      }
+
       if (btnInt.customId === 'lb_prev') {
         session.page = Math.max(0, session.page - 1);
       } else if (btnInt.customId === 'lb_next') {
@@ -259,15 +202,9 @@ function ensureLeaderboardButtonListener(client) {
       });
       session.page = page;
 
-      await btnInt.update(payload);
+      await btnInt.editReply(payload);
     } catch (err) {
       logger.error('Error handling leaderboard button interaction:', err);
-      if (!btnInt.replied && !btnInt.deferred) {
-        await btnInt.reply({
-          content: 'Could not update the leaderboard page right now.',
-          flags: MessageFlags.Ephemeral,
-        }).catch(() => {});
-      }
     }
   });
 }
@@ -296,7 +233,7 @@ export default {
       return;
     }
 
-    const rawLeaderboard = await fetchGuildLeaderboardCached(client, interaction.guildId);
+    const rawLeaderboard = await getLeaderboardRowsFromCache(client, interaction.guildId);
     if (!Array.isArray(rawLeaderboard) || rawLeaderboard.length === 0) {
       throw new TitanBotError(
         'No leaderboard data found',
@@ -306,7 +243,7 @@ export default {
     }
 
     const signature = rawLeaderboard
-      .slice(0, 15)
+      .slice(0, 20)
       .map((r) => `${r.userId}:${r.level ?? 0}:${r.totalXp ?? r.xp ?? 0}:${getWeeklyXpValue(r)}`)
       .join('|');
 
@@ -328,7 +265,7 @@ export default {
         modeIndex: 0,
         signature,
       });
-      setTimeout(() => activeSessions.delete(replyMsg.id), CACHE_TTL_MS);
+      setTimeout(() => activeSessions.delete(replyMsg.id), SESSION_TTL_MS);
     }
 
     logger.debug(`Leaderboard displayed for guild ${interaction.guildId}`);
