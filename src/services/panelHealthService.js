@@ -6,7 +6,6 @@ import {
     getVerificationPanelStatus,
     getReactionRolePanelStatus,
 } from '../utils/panelStatus.js';
-import { getAllReactionRoleMessages } from './reactionRoleService.js';
 
 async function persistVerificationMessageId(client, guildId, config, messageId) {
     if (!messageId || config.verification?.messageId === messageId) return;
