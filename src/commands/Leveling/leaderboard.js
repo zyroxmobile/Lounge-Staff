@@ -4,6 +4,10 @@ import {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
+  StringSelectMenuBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
   MessageFlags,
 } from 'discord.js';
 import { logger } from '../../utils/logger.js';
@@ -13,6 +17,7 @@ import {
   getLeaderboardRowsFromCache,
   getSortedLeaderboard,
   getWeeklyXpValue,
+  getMonthlyXpValue,
   getCachedPageCard,
   setCachedPageCard,
 } from '../../services/leveling/leaderboardCache.js';
@@ -21,17 +26,29 @@ import { InteractionHelper } from '../../utils/interactionHelper.js';
 
 const EMERALD_COLOR = '#2ECC71';
 const PAGE_SIZE = 10;
-const MODES = ['level', 'total', 'weekly'];
-const SESSION_TTL_MS = 10 * 60 * 1000;
+const MODES = ['total', 'weekly', 'monthly'];
+const SESSION_TTL_MS = 15 * 60 * 1000;
 
-const MODE_LABELS = {
-  level: 'Level XP',
-  total: 'Overall XP',
-  weekly: 'XP Gained This Week',
+const MODE_META = {
+  total: {
+    label: 'Overall XP',
+    subtitle: 'Top Members by Overall XP',
+    description: 'All-time XP earned in the server',
+  },
+  weekly: {
+    label: 'XP This Week',
+    subtitle: 'Top Members by Weekly XP',
+    description: 'Most XP gained this week',
+  },
+  monthly: {
+    label: 'XP This Month',
+    subtitle: 'Top Members by Monthly XP',
+    description: 'Most XP gained this month',
+  },
 };
 
-const activeSessions = new Map();
-let buttonListenerAttached = false;
+const activeSessions = new Map(); // messageId -> session
+let listenerAttached = false;
 
 function resolveCachedMember(guild, client, userId) {
   const id = String(userId);
@@ -47,13 +64,54 @@ function resolveCachedMember(guild, client, userId) {
   };
 }
 
-async function buildPagePayload({ guild, client, rawLeaderboard, page, modeIndex, signature }) {
-  const mode = MODES[modeIndex];
-  const sorted = getSortedLeaderboard(rawLeaderboard, mode);
+function getModeMetricValue(entry, mode) {
+  if (mode === 'weekly') return getWeeklyXpValue(entry);
+  if (mode === 'monthly') return getMonthlyXpValue(entry);
+  return Number(entry?.totalXp ?? entry?.xp ?? 0);
+}
+
+function buildComponents(safePage, totalPages, currentMode) {
+  const modeMenu = new StringSelectMenuBuilder()
+    .setCustomId('lb_mode_select')
+    .setPlaceholder(`View: ${MODE_META[currentMode].label}`)
+    .addOptions(
+      MODES.map((m) => ({
+        label: MODE_META[m].label,
+        description: MODE_META[m].description,
+        value: m,
+        default: m === currentMode,
+      }))
+    );
+
+  const buttonRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('lb_prev')
+      .setLabel('Previous')
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(safePage <= 0),
+    new ButtonBuilder()
+      .setCustomId('lb_jump')
+      .setLabel(`Page ${safePage + 1}/${totalPages}`)
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(totalPages <= 1),
+    new ButtonBuilder()
+      .setCustomId('lb_next')
+      .setLabel('Next')
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(safePage >= totalPages - 1)
+  );
+
+  return [new ActionRowBuilder().addComponents(modeMenu), buttonRow];
+}
+
+async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
+  const validMode = MODE_META[mode] ? mode : 'total';
+  const sorted = getSortedLeaderboard(rawLeaderboard, validMode);
   const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
-  const cacheKey = `${guild.id}:${mode}:${safePage}:${signature}`;
 
+  // Key by guild + mode + page + total count so cached pages stay fast across clicks
+  const cacheKey = `${guild.id}:${validMode}:${safePage}:${sorted.length}`;
   const hit = getCachedPageCard(cacheKey);
   if (hit) {
     return { payload: hit, page: safePage, totalPages };
@@ -61,8 +119,7 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, modeIndex
 
   const start = safePage * PAGE_SIZE;
   const slice = sorted.slice(start, start + PAGE_SIZE);
-  const topTotal = Math.max(1, Number(sorted[0]?.totalXp ?? sorted[0]?.xp ?? 1));
-  const topWeekly = Math.max(1, getWeeklyXpValue(sorted[0]) || 1);
+  const topMetric = Math.max(1, getModeMetricValue(sorted[0], validMode));
 
   const enrichedRows = slice.map((entry, i) => {
     const rankNum = start + i + 1;
@@ -71,17 +128,9 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, modeIndex
     const curXp = Number(entry.xp ?? 0);
     const totalXp = Number(entry.totalXp ?? curXp);
     const weeklyXp = getWeeklyXpValue(entry);
+    const monthlyXp = getMonthlyXpValue(entry);
     const xpForNextLevel = Math.max(1, getXpForLevel(lvl + 1) || 100);
-
-    let barXp = curXp;
-    let barNeeded = xpForNextLevel;
-    if (mode === 'total') {
-      barXp = totalXp;
-      barNeeded = topTotal;
-    } else if (mode === 'weekly') {
-      barXp = weeklyXp;
-      barNeeded = topWeekly;
-    }
+    const metricVal = getModeMetricValue(entry, validMode);
 
     return {
       rank: rankNum,
@@ -89,137 +138,222 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, modeIndex
       user,
       displayName: member?.displayName || user?.globalName || user?.username || null,
       level: lvl,
-      xp: barXp,
-      xpNeeded: barNeeded,
+      xp: metricVal,
+      xpNeeded: topMetric,
       rawXp: curXp,
       rawTotalXp: totalXp,
       weeklyXp,
+      monthlyXp,
       xpForNextLevel,
     };
   });
 
   const rangeStart = start + 1;
   const rangeEnd = start + slice.length;
-  const modeLabel = MODE_LABELS[mode];
-  const nextModeLabel = MODE_LABELS[MODES[(modeIndex + 1) % MODES.length]];
+  const meta = MODE_META[validMode];
+  const components = buildComponents(safePage, totalPages, validMode);
 
-  const cardAttachment = await generateLeaderboardCardAttachment({
-    guildName: `${guild?.name || 'Server'} (${rangeStart}-${rangeEnd} • ${modeLabel})`,
-    entries: enrichedRows,
-  });
-
-  const row = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId('lb_prev')
-      .setLabel('Previous')
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(safePage <= 0),
-    new ButtonBuilder()
-      .setCustomId('lb_next')
-      .setLabel('Next')
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(safePage >= totalPages - 1),
-    new ButtonBuilder()
-      .setCustomId('lb_mode')
-      .setLabel(`View: ${nextModeLabel}`)
-      .setStyle(ButtonStyle.Primary)
-  );
+  // Race card generation against a 2.2s budget so interactions never hit Discord's 3s deadline
+  const cardAttachment = await Promise.race([
+    generateLeaderboardCardAttachment({
+      guildName: `${guild?.name || 'Server'} (${rangeStart}-${rangeEnd})`,
+      entries: enrichedRows,
+    }),
+    new Promise((resolve) => setTimeout(() => resolve(null), 2200)),
+  ]);
 
   let payload;
   if (cardAttachment) {
-    const fileName = cardAttachment.name || 'leaderboard-card.png';
+    const fileName = `leaderboard-${validMode}-p${safePage + 1}.png`;
     cardAttachment.setName(fileName);
 
     const embed = new EmbedBuilder()
       .setColor(EMERALD_COLOR)
-      .setTitle(`${guild?.name || 'Server'} Leaderboard`)
-      .setDescription(`Page **${safePage + 1}/${totalPages}** (Ranks **${rangeStart}–${rangeEnd}**) • View: **${modeLabel}**`)
+      .setTitle(`${guild?.name || 'Server'} — ${meta.label}`)
+      .setDescription(
+        `${meta.subtitle} • Ranks **${rangeStart}–${rangeEnd}** of **${sorted.length}**`
+      )
       .setImage(`attachment://${fileName}`)
-      .setFooter({ text: `Page ${safePage + 1} of ${totalPages}` });
+      .setFooter({ text: `Page ${safePage + 1} of ${totalPages} • Use menu for views or button to jump` });
 
     payload = {
       content: null,
       files: [cardAttachment],
       embeds: [embed],
-      components: [row],
+      components,
     };
   } else {
-    const embed = new EmbedBuilder()
-      .setTitle(`Level Leaderboard (${rangeStart}–${rangeEnd})`)
-      .setColor(EMERALD_COLOR)
-      .setDescription(
-        enrichedRows
-          .map((r) => {
-            if (mode === 'weekly') {
-              return `**#${r.rank}** <@${r.userId}> — **${r.weeklyXp.toLocaleString()}** weekly XP (Lvl ${r.level})`;
-            }
-            if (mode === 'total') {
-              return `**#${r.rank}** <@${r.userId}> — **${r.rawTotalXp.toLocaleString()}** Total XP (Lvl ${r.level})`;
-            }
-            return `**#${r.rank}** <@${r.userId}> — Level ${r.level} • ${r.rawXp}/${r.xpForNextLevel} XP`;
-          })
-          .join('\n')
-      )
-      .setFooter({ text: `Page ${safePage + 1} of ${totalPages}` });
+    const lines = enrichedRows.map((r) => {
+      if (validMode === 'weekly') {
+        return `**#${r.rank}** <@${r.userId}> — **${r.weeklyXp.toLocaleString()}** weekly XP (Lvl ${r.level})`;
+      }
+      if (validMode === 'monthly') {
+        return `**#${r.rank}** <@${r.userId}> — **${r.monthlyXp.toLocaleString()}** monthly XP (Lvl ${r.level})`;
+      }
+      return `**#${r.rank}** <@${r.userId}> — **${r.rawTotalXp.toLocaleString()}** XP (Lvl ${r.level})`;
+    });
 
-    payload = { content: null, files: [], embeds: [embed], components: [row] };
+    const embed = new EmbedBuilder()
+      .setColor(EMERALD_COLOR)
+      .setTitle(`${guild?.name || 'Server'} — ${meta.label}`)
+      .setDescription(lines.join('\n') || 'No entries on this page.')
+      .setFooter({ text: `Page ${safePage + 1} of ${totalPages} • Ranks ${rangeStart}–${rangeEnd}` });
+
+    payload = {
+      content: null,
+      files: [],
+      embeds: [embed],
+      components,
+    };
   }
 
   setCachedPageCard(cacheKey, payload);
   return { payload, page: safePage, totalPages };
 }
 
-function ensureLeaderboardButtonListener(client) {
-  if (buttonListenerAttached || !client?.on) return;
-  buttonListenerAttached = true;
+function openJumpModal(interaction, messageId, totalPages) {
+  const modal = new ModalBuilder()
+    .setCustomId(`lb_jump_modal:${messageId}`)
+    .setTitle('Jump to Leaderboard Page');
 
-  client.on('interactionCreate', async (btnInt) => {
-    if (!btnInt.isButton()) return;
-    if (!['lb_prev', 'lb_next', 'lb_mode'].includes(btnInt.customId)) return;
+  const input = new TextInputBuilder()
+    .setCustomId('lb_jump_page_input')
+    .setLabel(`Page number (1 - ${totalPages})`)
+    .setStyle(TextInputStyle.Short)
+    .setPlaceholder('1')
+    .setRequired(true)
+    .setMinLength(1)
+    .setMaxLength(5);
 
-    const session = activeSessions.get(btnInt.message.id);
-    if (!session) return;
+  modal.addComponents(new ActionRowBuilder().addComponents(input));
+  return interaction.showModal(modal);
+}
 
+function ensureLeaderboardInteractionListener(client) {
+  if (listenerAttached || !client?.on) return;
+  listenerAttached = true;
+
+  client.on('interactionCreate', async (int) => {
     try {
-      if (btnInt.user.id !== session.ownerId) {
-        await btnInt.reply({
-          embeds: [
-            new EmbedBuilder()
-              .setColor('#e74c3c')
-              .setTitle('Restricted Controls')
-              .setDescription('Only the person who ran `/leaderboard` can use these controls.'),
-          ],
-          flags: MessageFlags.Ephemeral,
+      // 1. Page jump modal submission
+      if (int.isModalSubmit() && int.customId.startsWith('lb_jump_modal:')) {
+        const messageId = int.customId.split(':')[1];
+        const session = activeSessions.get(messageId);
+        if (!session) {
+          await int.reply({
+            content: 'This leaderboard session expired. Run `/leaderboard` again.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+        if (int.user.id !== session.ownerId) {
+          await int.reply({
+            content: 'Only the person who ran `/leaderboard` can use these controls.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+
+        const rawVal = int.fields.getTextInputValue('lb_jump_page_input').trim();
+        const targetPageNum = Number.parseInt(rawVal, 10);
+        const totalPages = Math.max(1, Math.ceil(session.rawLeaderboard.length / PAGE_SIZE));
+
+        if (!Number.isInteger(targetPageNum) || targetPageNum < 1 || targetPageNum > totalPages) {
+          await int.reply({
+            content: `Please enter a valid page number between **1** and **${totalPages}**.`,
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+
+        await int.deferUpdate();
+        session.page = targetPageNum - 1;
+
+        const { payload, page } = await buildPagePayload({
+          guild: int.guild,
+          client,
+          rawLeaderboard: session.rawLeaderboard,
+          page: session.page,
+          mode: session.mode,
         });
+        session.page = page;
+
+        const targetMsg = await int.channel?.messages?.fetch(messageId).catch(() => null);
+        if (targetMsg) {
+          await targetMsg.edit(payload);
+        }
         return;
       }
 
-      if (!btnInt.deferred && !btnInt.replied) {
-        await btnInt.deferUpdate();
-      }
+      // 2. View dropdown menu
+      if (int.isStringSelectMenu() && int.customId === 'lb_mode_select') {
+        const session = activeSessions.get(int.message.id);
+        if (!session) return;
 
-      if (btnInt.customId === 'lb_prev') {
-        session.page = Math.max(0, session.page - 1);
-      } else if (btnInt.customId === 'lb_next') {
-        session.page += 1;
-      } else if (btnInt.customId === 'lb_mode') {
-        session.modeIndex = (session.modeIndex + 1) % MODES.length;
+        if (int.user.id !== session.ownerId) {
+          await int.reply({
+            content: 'Only the person who ran `/leaderboard` can change the view.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+
+        await int.deferUpdate();
+        session.mode = int.values?.[0] || 'total';
         session.page = 0;
+
+        const { payload, page } = await buildPagePayload({
+          guild: int.guild,
+          client,
+          rawLeaderboard: session.rawLeaderboard,
+          page: session.page,
+          mode: session.mode,
+        });
+        session.page = page;
+        await int.editReply(payload);
+        return;
       }
 
-      const { payload, page } = await buildPagePayload({
-        guild: btnInt.guild,
-        client,
-        rawLeaderboard: session.rawLeaderboard,
-        page: session.page,
-        modeIndex: session.modeIndex,
-        signature: session.signature,
-      });
-      session.page = page;
+      // 3. Buttons (Prev / Jump / Next)
+      if (int.isButton() && ['lb_prev', 'lb_jump', 'lb_next'].includes(int.customId)) {
+        const session = activeSessions.get(int.message.id);
+        if (!session) return;
 
-      await btnInt.editReply(payload);
+        if (int.user.id !== session.ownerId) {
+          await int.reply({
+            content: 'Only the person who ran `/leaderboard` can use these controls.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+
+        const totalPages = Math.max(1, Math.ceil(session.rawLeaderboard.length / PAGE_SIZE));
+
+        if (int.customId === 'lb_jump') {
+          await openJumpModal(int, int.message.id, totalPages);
+          return;
+        }
+
+        await int.deferUpdate();
+
+        if (int.customId === 'lb_prev') {
+          session.page = Math.max(0, session.page - 1);
+        } else if (int.customId === 'lb_next') {
+          session.page = Math.min(totalPages - 1, session.page + 1);
+        }
+
+        const { payload, page } = await buildPagePayload({
+          guild: int.guild,
+          client,
+          rawLeaderboard: session.rawLeaderboard,
+          page: session.page,
+          mode: session.mode,
+        });
+        session.page = page;
+        await int.editReply(payload);
+      }
     } catch (err) {
-      logger.error('Error handling leaderboard button interaction:', err);
+      logger.error('Error handling leaderboard interaction:', err);
     }
   });
 }
@@ -227,12 +361,12 @@ function ensureLeaderboardButtonListener(client) {
 export default {
   data: new SlashCommandBuilder()
     .setName('leaderboard')
-    .setDescription("Shows the server's level leaderboard")
+    .setDescription("Shows the server's XP leaderboard with multiple views and pages")
     .setDMPermission(false),
   category: 'Leveling',
 
   async execute(interaction, config, client) {
-    ensureLeaderboardButtonListener(client);
+    ensureLeaderboardInteractionListener(client);
     await InteractionHelper.safeDefer(interaction);
 
     const levelingConfig = await getLevelingConfig(client, interaction.guildId);
@@ -258,18 +392,12 @@ export default {
       );
     }
 
-    const signature = rawLeaderboard
-      .slice(0, 20)
-      .map((r) => `${r.userId}:${r.level ?? 0}:${r.totalXp ?? r.xp ?? 0}:${getWeeklyXpValue(r)}`)
-      .join('|');
-
     const { payload, page } = await buildPagePayload({
       guild: interaction.guild,
       client,
       rawLeaderboard,
       page: 0,
-      modeIndex: 0,
-      signature,
+      mode: 'total',
     });
 
     const replyMsg = await InteractionHelper.safeEditReply(interaction, payload);
@@ -278,8 +406,7 @@ export default {
         ownerId: interaction.user.id,
         rawLeaderboard,
         page,
-        modeIndex: 0,
-        signature,
+        mode: 'total',
       });
       setTimeout(() => activeSessions.delete(replyMsg.id), SESSION_TTL_MS);
     }
