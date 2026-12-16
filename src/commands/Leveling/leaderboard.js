@@ -8,6 +8,7 @@ import {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
+  ComponentType,
   MessageFlags,
 } from 'discord.js';
 import { logger } from '../../utils/logger.js';
@@ -27,7 +28,7 @@ import { InteractionHelper } from '../../utils/interactionHelper.js';
 const EMERALD_COLOR = '#2ECC71';
 const PAGE_SIZE = 10;
 const MODES = ['total', 'weekly', 'monthly'];
-const SESSION_TTL_MS = 30 * 60 * 1000;
+const COLLECTOR_TIME_MS = 15 * 60 * 1000;
 
 const MODE_META = {
   total: {
@@ -47,12 +48,9 @@ const MODE_META = {
   },
 };
 
-const activeSessions = new Map();
-let listenerAttached = false;
-
 async function resolveMemberAndUser(guild, client, userId) {
   const id = String(userId);
-  let member = guild?.members?.cache?.get(id) || null;
+  const member = guild?.members?.cache?.get(id) || null;
   let user = member?.user || client?.users?.cache?.get(id) || null;
 
   if (!user && client?.users?.fetch) {
@@ -75,10 +73,11 @@ function getModeMetricValue(entry, mode) {
   return Number(entry?.totalXp ?? entry?.xp ?? 0);
 }
 
-function buildComponents(safePage, totalPages, currentMode) {
+function buildComponents(safePage, totalPages, currentMode, disabled = false) {
   const modeMenu = new StringSelectMenuBuilder()
     .setCustomId('lb_mode_select')
     .setPlaceholder(`View: ${MODE_META[currentMode].label}`)
+    .setDisabled(disabled)
     .addOptions(
       MODES.map((m) => ({
         label: MODE_META[m].label,
@@ -93,17 +92,17 @@ function buildComponents(safePage, totalPages, currentMode) {
       .setCustomId('lb_prev')
       .setLabel('Previous')
       .setStyle(ButtonStyle.Secondary)
-      .setDisabled(safePage <= 0),
+      .setDisabled(disabled || safePage <= 0),
     new ButtonBuilder()
       .setCustomId('lb_jump')
       .setLabel(`Page ${safePage + 1}/${totalPages}`)
       .setStyle(ButtonStyle.Primary)
-      .setDisabled(totalPages <= 1),
+      .setDisabled(disabled || totalPages <= 1),
     new ButtonBuilder()
       .setCustomId('lb_next')
       .setLabel('Next')
       .setStyle(ButtonStyle.Secondary)
-      .setDisabled(safePage >= totalPages - 1)
+      .setDisabled(disabled || safePage >= totalPages - 1)
   );
 
   return [new ActionRowBuilder().addComponents(modeMenu), buttonRow];
@@ -176,7 +175,7 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
   const rangeStart = start + 1;
   const rangeEnd = start + slice.length;
   const meta = MODE_META[validMode];
-  const components = buildComponents(safePage, totalPages, validMode);
+  const components = buildComponents(safePage, totalPages, validMode, false);
 
   const cardAttachment = await generateLeaderboardCardAttachment({
     guildName: `${guild?.name || 'Server'} (${rangeStart}-${rangeEnd})`,
@@ -219,153 +218,6 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
   return { payload, page: safePage, totalPages };
 }
 
-async function openJumpModal(interaction, messageId, totalPages) {
-  const modal = new ModalBuilder()
-    .setCustomId(`lb_jump_modal:${messageId}`)
-    .setTitle('Jump to Leaderboard Page');
-
-  const input = new TextInputBuilder()
-    .setCustomId('lb_jump_page_input')
-    .setLabel(`Page number (1 - ${totalPages})`)
-    .setStyle(TextInputStyle.Short)
-    .setPlaceholder('1')
-    .setRequired(true)
-    .setMinLength(1)
-    .setMaxLength(5);
-
-  modal.addComponents(new ActionRowBuilder().addComponents(input));
-  await interaction.showModal(modal);
-}
-
-function ensureLeaderboardInteractionListener(client) {
-  if (listenerAttached || !client?.on) return;
-  listenerAttached = true;
-
-  client.on('interactionCreate', async (int) => {
-    try {
-      // 1. Page jump modal submission
-      if (int.isModalSubmit() && int.customId.startsWith('lb_jump_modal:')) {
-        const messageId = int.customId.split(':')[1];
-        const session = activeSessions.get(messageId);
-        if (!session) {
-          await int.reply({
-            content: 'This leaderboard session expired. Run `/leaderboard` again.',
-            flags: MessageFlags.Ephemeral,
-          }).catch(() => {});
-          return;
-        }
-        if (int.user.id !== session.ownerId) {
-          await int.reply({
-            content: 'Only the person who ran `/leaderboard` can use these controls.',
-            flags: MessageFlags.Ephemeral,
-          }).catch(() => {});
-          return;
-        }
-
-        const rawVal = int.fields.getTextInputValue('lb_jump_page_input').trim();
-        const targetPageNum = Number.parseInt(rawVal, 10);
-        const totalPages = Math.max(1, Math.ceil(session.rawLeaderboard.length / PAGE_SIZE));
-
-        if (!Number.isInteger(targetPageNum) || targetPageNum < 1 || targetPageNum > totalPages) {
-          await int.reply({
-            content: `Please enter a valid page number between **1** and **${totalPages}**.`,
-            flags: MessageFlags.Ephemeral,
-          }).catch(() => {});
-          return;
-        }
-
-        await int.deferUpdate().catch(() => {});
-        session.page = targetPageNum - 1;
-
-        const { payload, page } = await buildPagePayload({
-          guild: int.guild,
-          client,
-          rawLeaderboard: session.rawLeaderboard,
-          page: session.page,
-          mode: session.mode,
-        });
-        session.page = page;
-
-        const targetMsg = session.message || (await int.channel?.messages?.fetch(messageId).catch(() => null));
-        if (targetMsg?.edit) {
-          await targetMsg.edit(payload).catch(() => {});
-        }
-        return;
-      }
-
-      // 2. View dropdown menu
-      if (int.isStringSelectMenu() && int.customId === 'lb_mode_select') {
-        const session = activeSessions.get(int.message.id);
-        if (!session) return;
-
-        if (int.user.id !== session.ownerId) {
-          await int.reply({
-            content: 'Only the person who ran `/leaderboard` can change the view.',
-            flags: MessageFlags.Ephemeral,
-          }).catch(() => {});
-          return;
-        }
-
-        await int.deferUpdate().catch(() => {});
-        session.mode = int.values?.[0] || 'total';
-        session.page = 0;
-
-        const { payload, page } = await buildPagePayload({
-          guild: int.guild,
-          client,
-          rawLeaderboard: session.rawLeaderboard,
-          page: session.page,
-          mode: session.mode,
-        });
-        session.page = page;
-        await int.editReply(payload).catch(() => {});
-        return;
-      }
-
-      // 3. Buttons (Prev / Jump / Next)
-      if (int.isButton() && ['lb_prev', 'lb_jump', 'lb_next'].includes(int.customId)) {
-        const session = activeSessions.get(int.message.id);
-        if (!session) return;
-
-        if (int.user.id !== session.ownerId) {
-          await int.reply({
-            content: 'Only the person who ran `/leaderboard` can use these controls.',
-            flags: MessageFlags.Ephemeral,
-          }).catch(() => {});
-          return;
-        }
-
-        const totalPages = Math.max(1, Math.ceil(session.rawLeaderboard.length / PAGE_SIZE));
-
-        if (int.customId === 'lb_jump') {
-          await openJumpModal(int, int.message.id, totalPages);
-          return;
-        }
-
-        await int.deferUpdate().catch(() => {});
-
-        if (int.customId === 'lb_prev') {
-          session.page = Math.max(0, session.page - 1);
-        } else if (int.customId === 'lb_next') {
-          session.page = Math.min(totalPages - 1, session.page + 1);
-        }
-
-        const { payload, page } = await buildPagePayload({
-          guild: int.guild,
-          client,
-          rawLeaderboard: session.rawLeaderboard,
-          page: session.page,
-          mode: session.mode,
-        });
-        session.page = page;
-        await int.editReply(payload).catch(() => {});
-      }
-    } catch (err) {
-      logger.error('Error handling leaderboard interaction:', err);
-    }
-  });
-}
-
 export default {
   data: new SlashCommandBuilder()
     .setName('leaderboard')
@@ -374,7 +226,6 @@ export default {
   category: 'Leveling',
 
   async execute(interaction, config, client) {
-    ensureLeaderboardInteractionListener(client);
     await InteractionHelper.safeDefer(interaction);
 
     const levelingConfig = await getLevelingConfig(client, interaction.guildId);
@@ -400,26 +251,123 @@ export default {
       );
     }
 
-    const { payload, page } = await buildPagePayload({
+    let currentPage = 0;
+    let currentMode = 'total';
+
+    const initial = await buildPagePayload({
       guild: interaction.guild,
       client,
       rawLeaderboard,
-      page: 0,
-      mode: 'total',
+      page: currentPage,
+      mode: currentMode,
+    });
+    currentPage = initial.page;
+
+    const replyMsg = await InteractionHelper.safeEditReply(interaction, initial.payload);
+    if (!replyMsg || typeof replyMsg.createMessageComponentCollector !== 'function') {
+      return;
+    }
+
+    const collector = replyMsg.createMessageComponentCollector({
+      time: COLLECTOR_TIME_MS,
     });
 
-    const replyMsg = await InteractionHelper.safeEditReply(interaction, payload);
-    const msgId = replyMsg?.id || interaction.message?.id;
-    if (msgId) {
-      activeSessions.set(msgId, {
-        ownerId: interaction.user.id,
-        rawLeaderboard,
-        page,
-        mode: 'total',
-        message: replyMsg || null,
-      });
-      setTimeout(() => activeSessions.delete(msgId), SESSION_TTL_MS);
-    }
+    collector.on('collect', async (compInt) => {
+      try {
+        if (compInt.user.id !== interaction.user.id) {
+          await compInt.reply({
+            content: 'Only the person who ran `/leaderboard` can use these controls.',
+            flags: MessageFlags.Ephemeral,
+          }).catch(() => {});
+          return;
+        }
+
+        const totalPages = Math.max(1, Math.ceil(rawLeaderboard.length / PAGE_SIZE));
+
+        if (compInt.componentType === ComponentType.Button && compInt.customId === 'lb_jump') {
+          const modalId = `lb_jump_modal_${compInt.id}`;
+          const modal = new ModalBuilder()
+            .setCustomId(modalId)
+            .setTitle('Jump to Leaderboard Page');
+
+          const input = new TextInputBuilder()
+            .setCustomId('lb_jump_page_input')
+            .setLabel(`Page number (1 - ${totalPages})`)
+            .setStyle(TextInputStyle.Short)
+            .setPlaceholder('1')
+            .setRequired(true)
+            .setMinLength(1)
+            .setMaxLength(5);
+
+          modal.addComponents(new ActionRowBuilder().addComponents(input));
+          await compInt.showModal(modal);
+
+          const modalSub = await compInt
+            .awaitModalSubmit({
+              time: 30_000,
+              filter: (m) => m.customId === modalId && m.user.id === interaction.user.id,
+            })
+            .catch(() => null);
+
+          if (!modalSub) return;
+
+          const rawVal = modalSub.fields.getTextInputValue('lb_jump_page_input').trim();
+          const targetPageNum = Number.parseInt(rawVal, 10);
+
+          if (!Number.isInteger(targetPageNum) || targetPageNum < 1 || targetPageNum > totalPages) {
+            await modalSub.reply({
+              content: `Please enter a valid page number between **1** and **${totalPages}**.`,
+              flags: MessageFlags.Ephemeral,
+            }).catch(() => {});
+            return;
+          }
+
+          await modalSub.deferUpdate().catch(() => {});
+          currentPage = targetPageNum - 1;
+
+          const next = await buildPagePayload({
+            guild: interaction.guild,
+            client,
+            rawLeaderboard,
+            page: currentPage,
+            mode: currentMode,
+          });
+          currentPage = next.page;
+          await replyMsg.edit(next.payload).catch(() => {});
+          return;
+        }
+
+        await compInt.deferUpdate().catch(() => {});
+
+        if (compInt.componentType === ComponentType.StringSelect && compInt.customId === 'lb_mode_select') {
+          currentMode = compInt.values?.[0] || 'total';
+          currentPage = 0;
+        } else if (compInt.componentType === ComponentType.Button && compInt.customId === 'lb_prev') {
+          currentPage = Math.max(0, currentPage - 1);
+        } else if (compInt.componentType === ComponentType.Button && compInt.customId === 'lb_next') {
+          currentPage = Math.min(totalPages - 1, currentPage + 1);
+        }
+
+        const next = await buildPagePayload({
+          guild: interaction.guild,
+          client,
+          rawLeaderboard,
+          page: currentPage,
+          mode: currentMode,
+        });
+        currentPage = next.page;
+        await replyMsg.edit(next.payload).catch(() => {});
+      } catch (err) {
+        logger.error('Error in leaderboard collector:', err);
+      }
+    });
+
+    collector.on('end', async () => {
+      const totalPages = Math.max(1, Math.ceil(rawLeaderboard.length / PAGE_SIZE));
+      await replyMsg
+        .edit({ components: buildComponents(currentPage, totalPages, currentMode, true) })
+        .catch(() => {});
+    });
 
     logger.debug(`Leaderboard displayed for guild ${interaction.guildId}`);
   },
