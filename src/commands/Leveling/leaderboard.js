@@ -27,7 +27,8 @@ import { InteractionHelper } from '../../utils/interactionHelper.js';
 const EMERALD_COLOR = '#2ECC71';
 const PAGE_SIZE = 10;
 const MODES = ['total', 'weekly', 'monthly'];
-const SESSION_TTL_MS = 15 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 60 * 1000;
+const CARD_TIMEOUT_MS = 900;
 
 const MODE_META = {
   total: {
@@ -47,7 +48,7 @@ const MODE_META = {
   },
 };
 
-const activeSessions = new Map(); // messageId -> session
+const activeSessions = new Map();
 let listenerAttached = false;
 
 function resolveCachedMember(guild, client, userId) {
@@ -104,13 +105,31 @@ function buildComponents(safePage, totalPages, currentMode) {
   return [new ActionRowBuilder().addComponents(modeMenu), buttonRow];
 }
 
+function buildTextEmbed(guild, validMode, sorted, enrichedRows, safePage, totalPages, rangeStart, rangeEnd) {
+  const meta = MODE_META[validMode];
+  const lines = enrichedRows.map((r) => {
+    if (validMode === 'weekly') {
+      return `**#${r.rank}** <@${r.userId}> — **${r.weeklyXp.toLocaleString()}** weekly XP (Lvl ${r.level})`;
+    }
+    if (validMode === 'monthly') {
+      return `**#${r.rank}** <@${r.userId}> — **${r.monthlyXp.toLocaleString()}** monthly XP (Lvl ${r.level})`;
+    }
+    return `**#${r.rank}** <@${r.userId}> — **${r.rawTotalXp.toLocaleString()}** XP (Lvl ${r.level})`;
+  });
+
+  return new EmbedBuilder()
+    .setColor(EMERALD_COLOR)
+    .setTitle(`${guild?.name || 'Server'} — ${meta.label}`)
+    .setDescription(lines.join('\n') || 'No entries on this page.')
+    .setFooter({ text: `Page ${safePage + 1} of ${totalPages} • Ranks ${rangeStart}–${rangeEnd} of ${sorted.length}` });
+}
+
 async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
   const validMode = MODE_META[mode] ? mode : 'total';
   const sorted = getSortedLeaderboard(rawLeaderboard, validMode);
   const totalPages = Math.max(1, Math.ceil(sorted.length / PAGE_SIZE));
   const safePage = Math.max(0, Math.min(page, totalPages - 1));
 
-  // Key by guild + mode + page + total count so cached pages stay fast across clicks
   const cacheKey = `${guild.id}:${validMode}:${safePage}:${sorted.length}`;
   const hit = getCachedPageCard(cacheKey);
   if (hit) {
@@ -153,14 +172,19 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
   const meta = MODE_META[validMode];
   const components = buildComponents(safePage, totalPages, validMode);
 
-  // Race card generation against a 2.2s budget so interactions never hit Discord's 3s deadline
-  const cardAttachment = await Promise.race([
-    generateLeaderboardCardAttachment({
-      guildName: `${guild?.name || 'Server'} (${rangeStart}-${rangeEnd})`,
-      entries: enrichedRows,
-    }),
-    new Promise((resolve) => setTimeout(() => resolve(null), 2200)),
-  ]);
+  let cardAttachment = null;
+  try {
+    cardAttachment = await Promise.race([
+      generateLeaderboardCardAttachment({
+        guildName: `${guild?.name || 'Server'} (${rangeStart}-${rangeEnd})`,
+        entries: enrichedRows,
+      }),
+      new Promise((resolve) => setTimeout(() => resolve(null), CARD_TIMEOUT_MS)),
+    ]);
+  } catch (err) {
+    logger.debug('Leaderboard card race skipped/failed:', err?.message || err);
+    cardAttachment = null;
+  }
 
   let payload;
   if (cardAttachment) {
@@ -183,26 +207,12 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
       components,
     };
   } else {
-    const lines = enrichedRows.map((r) => {
-      if (validMode === 'weekly') {
-        return `**#${r.rank}** <@${r.userId}> — **${r.weeklyXp.toLocaleString()}** weekly XP (Lvl ${r.level})`;
-      }
-      if (validMode === 'monthly') {
-        return `**#${r.rank}** <@${r.userId}> — **${r.monthlyXp.toLocaleString()}** monthly XP (Lvl ${r.level})`;
-      }
-      return `**#${r.rank}** <@${r.userId}> — **${r.rawTotalXp.toLocaleString()}** XP (Lvl ${r.level})`;
-    });
-
-    const embed = new EmbedBuilder()
-      .setColor(EMERALD_COLOR)
-      .setTitle(`${guild?.name || 'Server'} — ${meta.label}`)
-      .setDescription(lines.join('\n') || 'No entries on this page.')
-      .setFooter({ text: `Page ${safePage + 1} of ${totalPages} • Ranks ${rangeStart}–${rangeEnd}` });
-
     payload = {
       content: null,
       files: [],
-      embeds: [embed],
+      embeds: [
+        buildTextEmbed(guild, validMode, sorted, enrichedRows, safePage, totalPages, rangeStart, rangeEnd),
+      ],
       components,
     };
   }
@@ -211,7 +221,7 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
   return { payload, page: safePage, totalPages };
 }
 
-function openJumpModal(interaction, messageId, totalPages) {
+async function openJumpModal(interaction, messageId, totalPages) {
   const modal = new ModalBuilder()
     .setCustomId(`lb_jump_modal:${messageId}`)
     .setTitle('Jump to Leaderboard Page');
@@ -226,7 +236,27 @@ function openJumpModal(interaction, messageId, totalPages) {
     .setMaxLength(5);
 
   modal.addComponents(new ActionRowBuilder().addComponents(input));
-  return interaction.showModal(modal);
+  await interaction.showModal(modal);
+}
+
+async function safeAckUpdate(int) {
+  if (!int.deferred && !int.replied) {
+    await int.deferUpdate().catch(() => {});
+  }
+}
+
+async function safeUpdateMessage(int, payload) {
+  if (int.deferred) {
+    await int.editReply(payload).catch(async () => {
+      if (int.message?.edit) {
+        await int.message.edit(payload).catch(() => {});
+      }
+    });
+  } else if (!int.replied) {
+    await int.update(payload).catch(() => {});
+  } else if (int.message?.edit) {
+    await int.message.edit(payload).catch(() => {});
+  }
 }
 
 function ensureLeaderboardInteractionListener(client) {
@@ -243,14 +273,14 @@ function ensureLeaderboardInteractionListener(client) {
           await int.reply({
             content: 'This leaderboard session expired. Run `/leaderboard` again.',
             flags: MessageFlags.Ephemeral,
-          });
+          }).catch(() => {});
           return;
         }
         if (int.user.id !== session.ownerId) {
           await int.reply({
             content: 'Only the person who ran `/leaderboard` can use these controls.',
             flags: MessageFlags.Ephemeral,
-          });
+          }).catch(() => {});
           return;
         }
 
@@ -262,11 +292,11 @@ function ensureLeaderboardInteractionListener(client) {
           await int.reply({
             content: `Please enter a valid page number between **1** and **${totalPages}**.`,
             flags: MessageFlags.Ephemeral,
-          });
+          }).catch(() => {});
           return;
         }
 
-        await int.deferUpdate();
+        await safeAckUpdate(int);
         session.page = targetPageNum - 1;
 
         const { payload, page } = await buildPagePayload({
@@ -278,10 +308,11 @@ function ensureLeaderboardInteractionListener(client) {
         });
         session.page = page;
 
-        const targetMsg = await int.channel?.messages?.fetch(messageId).catch(() => null);
-        if (targetMsg) {
-          await targetMsg.edit(payload);
+        const targetMsg = session.message || (await int.channel?.messages?.fetch(messageId).catch(() => null));
+        if (targetMsg?.edit) {
+          await targetMsg.edit(payload).catch(() => {});
         }
+        await safeUpdateMessage(int, payload);
         return;
       }
 
@@ -294,11 +325,11 @@ function ensureLeaderboardInteractionListener(client) {
           await int.reply({
             content: 'Only the person who ran `/leaderboard` can change the view.',
             flags: MessageFlags.Ephemeral,
-          });
+          }).catch(() => {});
           return;
         }
 
-        await int.deferUpdate();
+        await safeAckUpdate(int);
         session.mode = int.values?.[0] || 'total';
         session.page = 0;
 
@@ -310,7 +341,7 @@ function ensureLeaderboardInteractionListener(client) {
           mode: session.mode,
         });
         session.page = page;
-        await int.editReply(payload);
+        await safeUpdateMessage(int, payload);
         return;
       }
 
@@ -323,7 +354,7 @@ function ensureLeaderboardInteractionListener(client) {
           await int.reply({
             content: 'Only the person who ran `/leaderboard` can use these controls.',
             flags: MessageFlags.Ephemeral,
-          });
+          }).catch(() => {});
           return;
         }
 
@@ -334,7 +365,7 @@ function ensureLeaderboardInteractionListener(client) {
           return;
         }
 
-        await int.deferUpdate();
+        await safeAckUpdate(int);
 
         if (int.customId === 'lb_prev') {
           session.page = Math.max(0, session.page - 1);
@@ -350,7 +381,7 @@ function ensureLeaderboardInteractionListener(client) {
           mode: session.mode,
         });
         session.page = page;
-        await int.editReply(payload);
+        await safeUpdateMessage(int, payload);
       }
     } catch (err) {
       logger.error('Error handling leaderboard interaction:', err);
@@ -401,14 +432,16 @@ export default {
     });
 
     const replyMsg = await InteractionHelper.safeEditReply(interaction, payload);
-    if (replyMsg?.id) {
-      activeSessions.set(replyMsg.id, {
+    const msgId = replyMsg?.id || interaction.message?.id;
+    if (msgId) {
+      activeSessions.set(msgId, {
         ownerId: interaction.user.id,
         rawLeaderboard,
         page,
         mode: 'total',
+        message: replyMsg || null,
       });
-      setTimeout(() => activeSessions.delete(replyMsg.id), SESSION_TTL_MS);
+      setTimeout(() => activeSessions.delete(msgId), SESSION_TTL_MS);
     }
 
     logger.debug(`Leaderboard displayed for guild ${interaction.guildId}`);
