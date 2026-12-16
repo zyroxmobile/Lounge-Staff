@@ -3,31 +3,34 @@ import { logger } from '../../utils/logger.js';
 
 const guildRowsMap = new Map(); // guildId -> Array<entry>
 const pageCardCache = new Map(); // cacheKey -> { payload, ts }
-const PAGE_CARD_TTL_MS = 5 * 60 * 1000;
-const MAX_PAGE_CARDS = 60;
+const PAGE_CARD_TTL_MS = 10 * 60 * 1000;
+const MAX_PAGE_CARDS = 120;
 
 export function getWeeklyXpValue(entry) {
   return Number(entry?.weeklyXp ?? entry?.weekXp ?? entry?.xpThisWeek ?? 0);
 }
 
-export function getSortedLeaderboard(rows, mode = 'level') {
+export function getMonthlyXpValue(entry) {
+  return Number(entry?.monthlyXp ?? entry?.monthXp ?? entry?.xpThisMonth ?? 0);
+}
+
+export function getSortedLeaderboard(rows, mode = 'total') {
   const list = Array.isArray(rows) ? [...rows] : [];
   return list.sort((a, b) => {
-    if (mode === 'total') {
-      const diff = Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
-      if (diff !== 0) return diff;
-      return Number(b?.level ?? 0) - Number(a?.level ?? 0);
-    }
     if (mode === 'weekly') {
       const diff = getWeeklyXpValue(b) - getWeeklyXpValue(a);
       if (diff !== 0) return diff;
       return Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
     }
-    const lvlDiff = Number(b?.level ?? 0) - Number(a?.level ?? 0);
-    if (lvlDiff !== 0) return lvlDiff;
-    const xpDiff = Number(b?.xp ?? 0) - Number(a?.xp ?? 0);
-    if (xpDiff !== 0) return xpDiff;
-    return Number(b?.totalXp ?? 0) - Number(a?.totalXp ?? 0);
+    if (mode === 'monthly') {
+      const diff = getMonthlyXpValue(b) - getMonthlyXpValue(a);
+      if (diff !== 0) return diff;
+      return Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
+    }
+    // Default: 'total' (Overall XP)
+    const diff = Number(b?.totalXp ?? b?.xp ?? 0) - Number(a?.totalXp ?? a?.xp ?? 0);
+    if (diff !== 0) return diff;
+    return Number(b?.level ?? 0) - Number(a?.level ?? 0);
   });
 }
 
@@ -53,7 +56,7 @@ export function getCachedPageCard(cacheKey) {
 export function setCachedPageCard(cacheKey, payload) {
   if (pageCardCache.size >= MAX_PAGE_CARDS) {
     const oldestKey = pageCardCache.keys().next().value;
-    pageCardCache.delete(oldestKey);
+    if (oldestKey) pageCardCache.delete(oldestKey);
   }
   pageCardCache.set(cacheKey, { payload, ts: Date.now() });
 }
@@ -62,8 +65,8 @@ export async function refreshGuildLeaderboardCache(client, guildId) {
   if (!guildId) return [];
 
   for (const args of [
+    [client, guildId, 500],
     [client, guildId, 100],
-    [client, guildId, 50],
     [client, guildId],
   ]) {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -105,9 +108,10 @@ export function updateUserXpInCache(guildId, userId, patch = {}) {
   if (!Array.isArray(rows) || rows.length === 0) return;
 
   const idx = rows.findIndex((r) => String(r.userId) === uId);
+  const addedXp = Number(patch.addedXp ?? 0);
+
   if (idx !== -1) {
     const cur = rows[idx];
-    const addedXp = Number(patch.addedXp ?? 0);
     rows[idx] = {
       ...cur,
       ...patch,
@@ -120,15 +124,20 @@ export function updateUserXpInCache(guildId, userId, patch = {}) {
         patch.weeklyXp !== undefined
           ? Number(patch.weeklyXp)
           : getWeeklyXpValue(cur) + Math.max(0, addedXp),
+      monthlyXp:
+        patch.monthlyXp !== undefined
+          ? Number(patch.monthlyXp)
+          : getMonthlyXpValue(cur) + Math.max(0, addedXp),
       level: patch.level !== undefined ? Number(patch.level) : Number(cur.level ?? 0),
     };
   } else if (patch.xp !== undefined || patch.totalXp !== undefined || patch.level !== undefined) {
     rows.push({
       userId: uId,
       level: Number(patch.level ?? 0),
-      xp: Number(patch.xp ?? patch.addedXp ?? 0),
-      totalXp: Number(patch.totalXp ?? patch.xp ?? patch.addedXp ?? 0),
-      weeklyXp: Number(patch.weeklyXp ?? patch.addedXp ?? 0),
+      xp: Number(patch.xp ?? addedXp),
+      totalXp: Number(patch.totalXp ?? patch.xp ?? addedXp),
+      weeklyXp: Number(patch.weeklyXp ?? Math.max(0, addedXp)),
+      monthlyXp: Number(patch.monthlyXp ?? Math.max(0, addedXp)),
     });
   }
 
@@ -140,7 +149,7 @@ export async function getCachedUserRank(client, guildId, userId) {
   const sorted = getSortedLeaderboard(rows, 'total');
   const idx = sorted.findIndex((entry) => String(entry.userId) === String(userId));
   if (idx === -1) return 0;
-  return Number(sorted[idx]?.rank) || idx + 1;
+  return idx + 1;
 }
 
 export async function warmAllGuildLeaderboardCaches(client) {
