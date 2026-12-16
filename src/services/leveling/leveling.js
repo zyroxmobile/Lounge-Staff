@@ -56,47 +56,55 @@ export function calculateTotalXp(level, currentXp = 0) {
   return total;
 }
 
+export async function getGuildLevelEntries(client, guildId) {
+  if (!guildId || typeof guildId !== 'string') {
+    throw new TitanBotError(
+      'Invalid guild ID',
+      ErrorTypes.VALIDATION,
+      'Guild ID is required.'
+    );
+  }
+
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) {
+    logger.warn(`Guild ${guildId} not found in cache`);
+    return [];
+  }
+
+  const members = await guild.members.fetch().catch(error => {
+    logger.error(`Failed to fetch members for guild ${guildId}:`, error);
+    return new Map();
+  });
+
+  const entries = [];
+
+  for (const [userId, member] of members) {
+    if (member.user.bot) continue;
+
+    const data = await getUserLevelData(client, guildId, userId);
+    if (
+      data &&
+      (data.totalXp > 0 || data.level > 0 || data.weeklyXp > 0 || data.monthlyXp > 0)
+    ) {
+      entries.push({
+        userId,
+        username: member.user.username,
+        discriminator: member.user.discriminator,
+        ...data
+      });
+    }
+  }
+
+  return entries;
+}
+
 export async function getLeaderboard(client, guildId, limit = 10) {
   try {
-    if (!guildId || typeof guildId !== 'string') {
-      throw new TitanBotError(
-        'Invalid guild ID',
-        ErrorTypes.VALIDATION,
-        'Guild ID is required.'
-      );
-    }
-
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       limit = Math.min(Math.max(limit, 1), 100);
     }
 
-    const guild = client.guilds.cache.get(guildId);
-    if (!guild) {
-      logger.warn(`Guild ${guildId} not found in cache`);
-      return [];
-    }
-
-    const members = await guild.members.fetch().catch(error => {
-      logger.error(`Failed to fetch members for guild ${guildId}:`, error);
-      return new Map();
-    });
-
-    const leaderboard = [];
-
-    for (const [userId, member] of members) {
-      if (member.user.bot) continue;
-
-      const data = await getUserLevelData(client, guildId, userId);
-      if (data && (data.totalXp > 0 || data.level > 0)) {
-        leaderboard.push({
-          userId,
-          username: member.user.username,
-          discriminator: member.user.discriminator,
-          ...data
-        });
-      }
-    }
-
+    const leaderboard = await getGuildLevelEntries(client, guildId);
     leaderboard.sort((a, b) => b.totalXp - a.totalXp);
 
     leaderboard.forEach((entry, index) => {
@@ -113,6 +121,25 @@ export async function getLeaderboard(client, guildId, limit = 10) {
       'Could not fetch the leaderboard at this time.'
     );
   }
+}
+
+export async function resetPeriodXp(client, guildId, period = 'weekly') {
+  const field = period === 'monthly' ? 'monthlyXp' : 'weeklyXp';
+  const entries = await getGuildLevelEntries(client, guildId);
+  let updatedCount = 0;
+
+  for (const entry of entries) {
+    if ((Number(entry[field]) || 0) > 0) {
+      await saveUserLevelData(client, guildId, entry.userId, {
+        ...entry,
+        [field]: 0,
+      });
+      updatedCount++;
+    }
+  }
+
+  logger.info(`Reset ${field} for ${updatedCount} member(s) in guild ${guildId}`);
+  return updatedCount;
 }
 
 export function createLeaderboardEmbed(leaderboard, guild) {
@@ -152,6 +179,7 @@ export async function getLevelingConfig(client, guildId) {
     xpCooldown: 20,
     levelUpMessage: '{user} has ascended from level **{oldLevel}** to level **{level}**!',
     levelUpChannel: null,
+    highlightChannel: null,
     ignoredChannels: [],
     ignoredRoles: [],
     blacklistedUsers: [],
@@ -194,17 +222,21 @@ export async function getUserLevelData(client, guildId, userId) {
         xp: 0,
         level: 0,
         totalXp: 0,
+        weeklyXp: 0,
+        monthlyXp: 0,
         lastMessage: 0,
         rank: 0
       };
     }
 
     return {
-      xp: Math.max(0, data.xp || 0),
-      level: Math.max(0, Math.min(data.level || 0, MAX_LEVEL)),
-      totalXp: Math.max(0, data.totalXp || 0),
-      lastMessage: data.lastMessage || 0,
-      rank: data.rank || 0
+      xp: Math.max(0, Number(data.xp) || 0),
+      level: Math.max(0, Math.min(Number(data.level) || 0, MAX_LEVEL)),
+      totalXp: Math.max(0, Number(data.totalXp) || 0),
+      weeklyXp: Math.max(0, Number(data.weeklyXp) || 0),
+      monthlyXp: Math.max(0, Number(data.monthlyXp) || 0),
+      lastMessage: Number(data.lastMessage) || 0,
+      rank: Number(data.rank) || 0
     };
   } catch (error) {
     logger.error(`Error getting user level data for ${userId}:`, error);
@@ -237,6 +269,8 @@ export async function saveUserLevelData(client, guildId, userId, data) {
       xp: Math.max(0, Number(data.xp) || 0),
       level: Math.max(0, Math.min(Number(data.level) || 0, MAX_LEVEL)),
       totalXp: Math.max(0, Number(data.totalXp) || 0),
+      weeklyXp: Math.max(0, Number(data.weeklyXp) || 0),
+      monthlyXp: Math.max(0, Number(data.monthlyXp) || 0),
       lastMessage: Number(data.lastMessage) || 0,
       rank: Number(data.rank) || 0
     };
