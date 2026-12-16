@@ -4,6 +4,7 @@ import { botConfig } from "../config/bot.js";
 import { reconcileTicketPanels, reconcileVerificationPanels, reconcileReactionRolePanelHealth } from "../services/panelHealthService.js";
 import { reconcileLevelRoles } from "../services/leveling/levelRoleSyncService.js";
 import { initRiffyAfterReady } from "../services/music/riffySetup.js";
+import { startXpResetScheduler } from '../services/leveling/xpSystem.js';
 
 export default {
   name: Events.ClientReady,
