@@ -28,7 +28,6 @@ const EMERALD_COLOR = '#2ECC71';
 const PAGE_SIZE = 10;
 const MODES = ['total', 'weekly', 'monthly'];
 const SESSION_TTL_MS = 30 * 60 * 1000;
-const CARD_TIMEOUT_MS = 900;
 
 const MODE_META = {
   total: {
@@ -51,10 +50,15 @@ const MODE_META = {
 const activeSessions = new Map();
 let listenerAttached = false;
 
-function resolveCachedMember(guild, client, userId) {
+async function resolveMemberAndUser(guild, client, userId) {
   const id = String(userId);
-  const member = guild?.members?.cache?.get(id) || null;
-  const user = member?.user || client?.users?.cache?.get(id) || null;
+  let member = guild?.members?.cache?.get(id) || null;
+  let user = member?.user || client?.users?.cache?.get(id) || null;
+
+  if (!user && client?.users?.fetch) {
+    user = await client.users.fetch(id).catch(() => null);
+  }
+
   return {
     member,
     user: user || {
@@ -140,51 +144,45 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
   const slice = sorted.slice(start, start + PAGE_SIZE);
   const topMetric = Math.max(1, getModeMetricValue(sorted[0], validMode));
 
-  const enrichedRows = slice.map((entry, i) => {
-    const rankNum = start + i + 1;
-    const { member, user } = resolveCachedMember(guild, client, entry.userId);
-    const lvl = Number(entry.level ?? 0);
-    const curXp = Number(entry.xp ?? 0);
-    const totalXp = Number(entry.totalXp ?? curXp);
-    const weeklyXp = getWeeklyXpValue(entry);
-    const monthlyXp = getMonthlyXpValue(entry);
-    const xpForNextLevel = Math.max(1, getXpForLevel(lvl + 1) || 100);
-    const metricVal = getModeMetricValue(entry, validMode);
+  const enrichedRows = await Promise.all(
+    slice.map(async (entry, i) => {
+      const rankNum = start + i + 1;
+      const { member, user } = await resolveMemberAndUser(guild, client, entry.userId);
+      const lvl = Number(entry.level ?? 0);
+      const curXp = Number(entry.xp ?? 0);
+      const totalXp = Number(entry.totalXp ?? curXp);
+      const weeklyXp = getWeeklyXpValue(entry);
+      const monthlyXp = getMonthlyXpValue(entry);
+      const xpForNextLevel = Math.max(1, getXpForLevel(lvl + 1) || 100);
+      const metricVal = getModeMetricValue(entry, validMode);
 
-    return {
-      rank: rankNum,
-      userId: entry.userId,
-      user,
-      displayName: member?.displayName || user?.globalName || user?.username || null,
-      level: lvl,
-      xp: metricVal,
-      xpNeeded: topMetric,
-      rawXp: curXp,
-      rawTotalXp: totalXp,
-      weeklyXp,
-      monthlyXp,
-      xpForNextLevel,
-    };
-  });
+      return {
+        rank: rankNum,
+        userId: entry.userId,
+        user,
+        displayName: member?.displayName || user?.globalName || user?.username || null,
+        level: lvl,
+        xp: metricVal,
+        xpNeeded: topMetric,
+        rawXp: curXp,
+        rawTotalXp: totalXp,
+        weeklyXp,
+        monthlyXp,
+        xpForNextLevel,
+      };
+    })
+  );
 
   const rangeStart = start + 1;
   const rangeEnd = start + slice.length;
   const meta = MODE_META[validMode];
   const components = buildComponents(safePage, totalPages, validMode);
 
-  let cardAttachment = null;
-  try {
-    cardAttachment = await Promise.race([
-      generateLeaderboardCardAttachment({
-        guildName: `${guild?.name || 'Server'} (${rangeStart}-${rangeEnd})`,
-        entries: enrichedRows,
-      }),
-      new Promise((resolve) => setTimeout(() => resolve(null), CARD_TIMEOUT_MS)),
-    ]);
-  } catch (err) {
-    logger.debug('Leaderboard card race skipped/failed:', err?.message || err);
-    cardAttachment = null;
-  }
+  const cardAttachment = await generateLeaderboardCardAttachment({
+    guildName: `${guild?.name || 'Server'} (${rangeStart}-${rangeEnd})`,
+    subtitle: `${meta.label} • Page ${safePage + 1}/${totalPages}`,
+    entries: enrichedRows,
+  });
 
   let payload;
   if (cardAttachment) {
@@ -198,7 +196,7 @@ async function buildPagePayload({ guild, client, rawLeaderboard, page, mode }) {
         `${meta.subtitle} • Ranks **${rangeStart}–${rangeEnd}** of **${sorted.length}**`
       )
       .setImage(`attachment://${fileName}`)
-      .setFooter({ text: `Page ${safePage + 1} of ${totalPages} • Use menu for views or button to jump` });
+      .setFooter({ text: `Page ${safePage + 1} of ${totalPages} • Select view or click Page button to jump` });
 
     payload = {
       content: null,
@@ -239,26 +237,6 @@ async function openJumpModal(interaction, messageId, totalPages) {
   await interaction.showModal(modal);
 }
 
-async function safeAckUpdate(int) {
-  if (!int.deferred && !int.replied) {
-    await int.deferUpdate().catch(() => {});
-  }
-}
-
-async function safeUpdateMessage(int, payload) {
-  if (int.deferred) {
-    await int.editReply(payload).catch(async () => {
-      if (int.message?.edit) {
-        await int.message.edit(payload).catch(() => {});
-      }
-    });
-  } else if (!int.replied) {
-    await int.update(payload).catch(() => {});
-  } else if (int.message?.edit) {
-    await int.message.edit(payload).catch(() => {});
-  }
-}
-
 function ensureLeaderboardInteractionListener(client) {
   if (listenerAttached || !client?.on) return;
   listenerAttached = true;
@@ -296,7 +274,7 @@ function ensureLeaderboardInteractionListener(client) {
           return;
         }
 
-        await safeAckUpdate(int);
+        await int.deferUpdate().catch(() => {});
         session.page = targetPageNum - 1;
 
         const { payload, page } = await buildPagePayload({
@@ -312,7 +290,6 @@ function ensureLeaderboardInteractionListener(client) {
         if (targetMsg?.edit) {
           await targetMsg.edit(payload).catch(() => {});
         }
-        await safeUpdateMessage(int, payload);
         return;
       }
 
@@ -329,7 +306,7 @@ function ensureLeaderboardInteractionListener(client) {
           return;
         }
 
-        await safeAckUpdate(int);
+        await int.deferUpdate().catch(() => {});
         session.mode = int.values?.[0] || 'total';
         session.page = 0;
 
@@ -341,7 +318,7 @@ function ensureLeaderboardInteractionListener(client) {
           mode: session.mode,
         });
         session.page = page;
-        await safeUpdateMessage(int, payload);
+        await int.editReply(payload).catch(() => {});
         return;
       }
 
@@ -365,7 +342,7 @@ function ensureLeaderboardInteractionListener(client) {
           return;
         }
 
-        await safeAckUpdate(int);
+        await int.deferUpdate().catch(() => {});
 
         if (int.customId === 'lb_prev') {
           session.page = Math.max(0, session.page - 1);
@@ -381,7 +358,7 @@ function ensureLeaderboardInteractionListener(client) {
           mode: session.mode,
         });
         session.page = page;
-        await safeUpdateMessage(int, payload);
+        await int.editReply(payload).catch(() => {});
       }
     } catch (err) {
       logger.error('Error handling leaderboard interaction:', err);
