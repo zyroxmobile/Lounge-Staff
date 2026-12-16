@@ -1,7 +1,13 @@
 import { SlashCommandBuilder, EmbedBuilder, MessageFlags } from 'discord.js';
 import { logger } from '../../utils/logger.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
-import { getUserLevelData, getLevelingConfig, getXpForLevel, getLeaderboard } from '../../services/leveling/leveling.js';
+import {
+  getUserLevelData,
+  getLevelingConfig,
+  getXpForLevel,
+  getLeaderboard,
+} from '../../services/leveling/leveling.js';
+import { getCachedUserRank } from '../../services/leveling/leaderboardCache.js';
 import { generateRankCardAttachment } from '../../utils/levelingCard.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
@@ -53,20 +59,26 @@ export default {
 
       const userData = await getUserLevelData(client, interaction.guildId, targetUser.id);
       const safeUserData = {
-        level: userData?.level ?? 0,
-        xp: userData?.xp ?? 0,
-        totalXp: userData?.totalXp ?? 0,
+        level: Number(userData?.level ?? 0),
+        xp: Number(userData?.xp ?? 0),
+        totalXp: Number(userData?.totalXp ?? userData?.xp ?? 0),
       };
 
       const xpNeeded = Math.max(1, getXpForLevel(safeUserData.level + 1) || 100);
-      const progress = safeUserData.xp >= 0
-        ? Math.max(0, Math.min(100, Math.floor((safeUserData.xp / xpNeeded) * 100)))
-        : 0;
+      const progress =
+        safeUserData.xp >= 0
+          ? Math.max(0, Math.min(100, Math.floor((safeUserData.xp / xpNeeded) * 100)))
+          : 0;
       const progressBar = createProgressBar(progress, 20);
 
       let rank = Number(userData?.rank) || 0;
+
       if (!rank) {
-        let leaderboard = await getLeaderboard(client, interaction.guildId, 100).catch(() => []);
+        rank = await getCachedUserRank(client, interaction.guildId, targetUser.id).catch(() => 0);
+      }
+
+      if (!rank) {
+        let leaderboard = await getLeaderboard(client, interaction.guildId, 500).catch(() => []);
         if (!Array.isArray(leaderboard) || leaderboard.length === 0) {
           leaderboard = await getLeaderboard(client, interaction.guildId).catch(() => []);
         }
@@ -80,7 +92,7 @@ export default {
         });
         const idx = sorted.findIndex((entry) => String(entry.userId) === String(targetUser.id));
         if (idx !== -1) {
-          rank = Number(sorted[idx]?.rank) || idx + 1;
+          rank = idx + 1;
         }
       }
 
@@ -91,7 +103,7 @@ export default {
         xp: safeUserData.xp,
         xpNeeded,
         totalXp: safeUserData.totalXp,
-        rank,
+        rank: rank > 0 ? rank : null,
       });
 
       if (cardAttachment) {
@@ -112,6 +124,11 @@ export default {
           .setTitle(`${member.displayName}'s Rank`)
           .setThumbnail(member.displayAvatarURL({ dynamic: true }))
           .addFields(
+            {
+              name: 'Rank',
+              value: rank > 0 ? `#${rank}` : 'Unranked',
+              inline: true,
+            },
             {
               name: 'Level',
               value: safeUserData.level.toString(),
