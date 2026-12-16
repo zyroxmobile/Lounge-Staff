@@ -2,14 +2,245 @@
 
 import { EmbedBuilder } from 'discord.js';
 import { logger } from '../../utils/logger.js';
-import { getLevelingConfig, getXpForLevel, getUserLevelData, saveUserLevelData } from './leveling.js';
+import {
+  getLevelingConfig,
+  getXpForLevel,
+  getUserLevelData,
+  saveUserLevelData,
+  getGuildLevelEntries,
+  resetPeriodXp,
+} from './leveling.js';
 import { logEvent, EVENT_TYPES } from '../loggingService.js';
 import { formatLogLine } from '../../utils/logging/logEmbeds.js';
 import { Mutex } from '../../utils/mutex.js';
 import { wrapServiceBoundary } from '../../utils/errorHandler.js';
-import { generateLevelUpCardAttachment } from '../../utils/levelingCard.js';
+import {
+  generateLevelUpCardAttachment,
+  generateLeaderboardCardAttachment,
+} from '../../utils/levelingCard.js';
 
 const EMERALD_COLOR = '#2ECC71';
+const FIVE_MINUTES_MS = 5 * 60 * 1000;
+const TICK_INTERVAL_MS = 30 * 1000;
+
+let schedulerStarted = false;
+const completedScheduleKeys = new Set();
+
+export function getNextWeeklyResetDate(now = new Date()) {
+  // Weekly reset: Every Sunday at 00:00 UTC (= Sunday 06:00 AM Bangladesh Time, UTC+6)
+  const next = new Date(Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate(),
+    0, 0, 0, 0
+  ));
+  const daysUntilSunday = (7 - now.getUTCDay()) % 7;
+  next.setUTCDate(next.getUTCDate() + daysUntilSunday);
+  if (next.getTime() <= now.getTime()) {
+    next.setUTCDate(next.getUTCDate() + 7);
+  }
+  return next;
+}
+
+export function getNextMonthlyResetDate(now = new Date()) {
+  // Monthly reset: Every 1st of the month at 06:00 UTC (= 12:00 PM / noon Bangladesh Time, UTC+6)
+  let year = now.getUTCFullYear();
+  let month = now.getUTCMonth();
+  let candidate = new Date(Date.UTC(year, month, 1, 6, 0, 0, 0));
+  if (candidate.getTime() <= now.getTime()) {
+    month += 1;
+    if (month > 11) {
+      month = 0;
+      year += 1;
+    }
+    candidate = new Date(Date.UTC(year, month, 1, 6, 0, 0, 0));
+  }
+  return candidate;
+}
+
+export function formatCountdown(targetDate, now = new Date()) {
+  const diffMs = Math.max(0, targetDate.getTime() - now.getTime());
+  const totalMinutes = Math.floor(diffMs / 60000);
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const minutes = totalMinutes % 60;
+
+  const parts = [];
+  if (days > 0) parts.push(`${days}d`);
+  if (hours > 0 || days > 0) parts.push(`${hours}h`);
+  parts.push(`${minutes}m`);
+  return parts.join(' ');
+}
+
+export function getWeeklyXpCountdown(now = new Date()) {
+  const nextReset = getNextWeeklyResetDate(now);
+  return {
+    nextReset,
+    unixTimestamp: Math.floor(nextReset.getTime() / 1000),
+    formatted: formatCountdown(nextReset, now),
+    scheduleLabel: 'Every Sunday at 6:00 AM BST (00:00 UTC)',
+  };
+}
+
+export function getMonthlyXpCountdown(now = new Date()) {
+  const nextReset = getNextMonthlyResetDate(now);
+  return {
+    nextReset,
+    unixTimestamp: Math.floor(nextReset.getTime() / 1000),
+    formatted: formatCountdown(nextReset, now),
+    scheduleLabel: '1st of every month at 06:00 UTC (12:00 PM BST)',
+  };
+}
+
+function resolveHighlightChannel(guild, config) {
+  const preferredId = config.highlightChannel || config.levelUpChannel;
+  if (preferredId) {
+    const ch = guild.channels.cache.get(preferredId);
+    if (ch && ch.isTextBased()) return ch;
+  }
+  if (guild.systemChannel && guild.systemChannel.isTextBased()) {
+    return guild.systemChannel;
+  }
+  return guild.channels.cache.find(
+    (ch) => ch.isTextBased() && ch.permissionsFor(guild.members.me)?.has(['SendMessages', 'AttachFiles'])
+  ) || null;
+}
+
+export async function sendPeriodTop10Highlight(client, guild, period = 'weekly') {
+  const isMonthly = period === 'monthly';
+  const field = isMonthly ? 'monthlyXp' : 'weeklyXp';
+  const periodTitle = isMonthly ? 'Monthly XP' : 'Weekly XP';
+
+  const config = await getLevelingConfig(client, guild.id);
+  const channel = resolveHighlightChannel(guild, config);
+  if (!channel) {
+    logger.warn(`No text channel found for ${periodTitle} highlight in guild ${guild.id}`);
+    return;
+  }
+
+  const perms = channel.permissionsFor(guild.members.me);
+  if (!perms || !perms.has(['SendMessages', 'AttachFiles'])) {
+    logger.warn(`Missing SendMessages/AttachFiles permission in channel ${channel.id}`);
+    return;
+  }
+
+  const entries = await getGuildLevelEntries(client, guild.id);
+  const sorted = [...entries]
+    .sort((a, b) => (Number(b[field]) || 0) - (Number(a[field]) || 0))
+    .slice(0, 10);
+
+  const topValue = Math.max(1, Number(sorted[0]?.[field]) || 1);
+  const enrichedRows = sorted.map((entry, idx) => {
+    const member = guild.members.cache.get(entry.userId) || null;
+    const user = member?.user || client.users.cache.get(entry.userId) || {
+      id: entry.userId,
+      username: entry.username || `member_${String(entry.userId).slice(-4)}`,
+      displayAvatarURL: () => null,
+    };
+    const metricXp = Number(entry[field]) || 0;
+
+    return {
+      rank: idx + 1,
+      userId: entry.userId,
+      user,
+      displayName: member?.displayName || entry.username || user.username,
+      level: Number(entry.level) || 0,
+      xp: metricXp,
+      xpNeeded: topValue,
+    };
+  });
+
+  const cardAttachment = await generateLeaderboardCardAttachment({
+    guildName: `${guild.name} — Top 10 ${periodTitle}`,
+    entries: enrichedRows,
+  });
+
+  const summaryLines = enrichedRows.length > 0
+    ? enrichedRows.map((r) => `**#${r.rank}** <@${r.userId}> — **${r.xp.toLocaleString()}** ${periodTitle} (Lvl ${r.level})`).join('\n')
+    : `No ${periodTitle} recorded this cycle.`;
+
+  const embed = new EmbedBuilder()
+    .setColor(EMERALD_COLOR)
+    .setTitle(`🏆 Top 10 ${periodTitle} Highlight`)
+    .setDescription(
+      `Here are the Top 10 rankers before the **${periodTitle}** reset in **5 minutes** so rewards can be issued:\n\n${summaryLines}`
+    )
+    .setTimestamp();
+
+  if (cardAttachment) {
+    const fileName = `top10-${period}-highlight.png`;
+    cardAttachment.setName(fileName);
+    embed.setImage(`attachment://${fileName}`);
+    await channel.send({ embeds: [embed], files: [cardAttachment] }).catch((err) => {
+      logger.error(`Failed to send ${periodTitle} highlight card in ${channel.id}:`, err);
+    });
+  } else {
+    await channel.send({ embeds: [embed] }).catch((err) => {
+      logger.error(`Failed to send ${periodTitle} highlight embed in ${channel.id}:`, err);
+    });
+  }
+}
+
+async function runScheduledPeriodCycle(client, period, resetTimestampMs) {
+  const isMonthly = period === 'monthly';
+  const label = isMonthly ? 'Monthly XP' : 'Weekly XP';
+  const highlightKey = `highlight:${period}:${resetTimestampMs}`;
+  const resetKey = `reset:${period}:${resetTimestampMs}`;
+
+  if (!completedScheduleKeys.has(highlightKey)) {
+    completedScheduleKeys.add(highlightKey);
+    logger.info(`Sending pre-reset Top 10 ${label} highlight (5 mins before ${new Date(resetTimestampMs).toISOString()})`);
+    for (const [, guild] of client.guilds.cache) {
+      await sendPeriodTop10Highlight(client, guild, period).catch((err) => {
+        logger.error(`Error sending ${label} highlight for guild ${guild.id}:`, err);
+      });
+    }
+  }
+
+  const remainingMs = resetTimestampMs - Date.now();
+  if (remainingMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, remainingMs));
+  }
+
+  if (!completedScheduleKeys.has(resetKey)) {
+    completedScheduleKeys.add(resetKey);
+    logger.info(`Executing scheduled ${label} reset at ${new Date().toISOString()}`);
+    for (const [, guild] of client.guilds.cache) {
+      await resetPeriodXp(client, guild.id, period).catch((err) => {
+        logger.error(`Error resetting ${label} for guild ${guild.id}:`, err);
+      });
+    }
+  }
+}
+
+export function startXpResetScheduler(client) {
+  if (schedulerStarted || !client) return;
+  schedulerStarted = true;
+
+  const checkSchedules = async () => {
+    try {
+      const now = new Date();
+
+      const nextWeekly = getNextWeeklyResetDate(now);
+      const weeklyHighlightTime = nextWeekly.getTime() - FIVE_MINUTES_MS;
+      if (now.getTime() >= weeklyHighlightTime && now.getTime() <= nextWeekly.getTime()) {
+        await runScheduledPeriodCycle(client, 'weekly', nextWeekly.getTime());
+      }
+
+      const nextMonthly = getNextMonthlyResetDate(now);
+      const monthlyHighlightTime = nextMonthly.getTime() - FIVE_MINUTES_MS;
+      if (now.getTime() >= monthlyHighlightTime && now.getTime() <= nextMonthly.getTime()) {
+        await runScheduledPeriodCycle(client, 'monthly', nextMonthly.getTime());
+      }
+    } catch (err) {
+      logger.error('Error in XP reset scheduler tick:', err);
+    }
+  };
+
+  checkSchedules();
+  setInterval(checkSchedules, TICK_INTERVAL_MS);
+  logger.info('XP weekly & monthly reset scheduler initialized.');
+}
 
 export const addXp = wrapServiceBoundary(async function addXp(client, guild, member, xpToAdd) {
   const lockKey = `leveling:${guild.id}:${member.user.id}`;
@@ -29,6 +260,8 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
 
     levelData.xp += xpToAdd;
     levelData.totalXp += xpToAdd;
+    levelData.weeklyXp = (Number(levelData.weeklyXp) || 0) + xpToAdd;
+    levelData.monthlyXp = (Number(levelData.monthlyXp) || 0) + xpToAdd;
     levelData.lastMessage = Date.now();
 
     let xpNeededForNextLevel = getXpForLevel(levelData.level);
@@ -80,6 +313,8 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
       level: levelData.level,
       xp: levelData.xp,
       totalXp: levelData.totalXp,
+      weeklyXp: levelData.weeklyXp,
+      monthlyXp: levelData.monthlyXp,
       xpNeeded: getXpForLevel(levelData.level + 1),
       leveledUp: didLevelUp,
     };
