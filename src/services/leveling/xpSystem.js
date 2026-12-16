@@ -22,6 +22,7 @@ import {
 const EMERALD_COLOR = '#2ECC71';
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 const TICK_INTERVAL_MS = 30 * 1000;
+const DEFAULT_LEADERBOARD_CHANNEL_ID = '1551963055888273408';
 
 let schedulerStarted = false;
 const completedScheduleKeys = new Set();
@@ -93,17 +94,15 @@ export function getMonthlyXpCountdown(now = new Date()) {
 }
 
 function resolveHighlightChannel(guild, config) {
-  const preferredId = config.highlightChannel || config.levelUpChannel;
-  if (preferredId) {
-    const ch = guild.channels.cache.get(preferredId);
-    if (ch && ch.isTextBased()) return ch;
-  }
-  if (guild.systemChannel && guild.systemChannel.isTextBased()) {
-    return guild.systemChannel;
-  }
-  return guild.channels.cache.find(
-    (ch) => ch.isTextBased() && ch.permissionsFor(guild.members.me)?.has(['SendMessages', 'AttachFiles'])
-  ) || null;
+  const channelId =
+    config?.leaderboardChannel ||
+    config?.highlightChannel ||
+    DEFAULT_LEADERBOARD_CHANNEL_ID;
+
+  if (!channelId) return null;
+  const ch = guild.channels.cache.get(String(channelId));
+  if (ch && ch.isTextBased()) return ch;
+  return null;
 }
 
 export async function sendPeriodTop10Highlight(client, guild, period = 'weekly') {
