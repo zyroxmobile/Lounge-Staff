@@ -1,11 +1,11 @@
 import { SlashCommandBuilder } from 'discord.js';
-import { createEmbed, successEmbed, infoEmbed, warningEmbed } from '../../utils/embeds.js';
-import { getEconomyData, setEconomyData } from '../../utils/economy.js';
+import { successEmbed, warningEmbed } from '../../utils/embeds.js';
+import { getEconomyData, setEconomyData, formatCurrency } from '../../utils/economy.js';
 import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
-const BASE_WIN_CHANCE = 0.4;
-const CLOVER_WIN_BONUS = 0.1;
+const BASE_WIN_CHANCE = 0.42;
+const CLOVER_WIN_BONUS = 0.12;
 const CHARM_WIN_BONUS = 0.08;
 const PAYOUT_MULTIPLIER = 2.0;
 const GAMBLE_COOLDOWN = 5 * 60 * 1000;
@@ -13,11 +13,11 @@ const GAMBLE_COOLDOWN = 5 * 60 * 1000;
 export default {
     data: new SlashCommandBuilder()
         .setName('gamble')
-        .setDescription('Gamble your money for a chance to win more')
+        .setDescription('Wager Crystals in the casino for a chance to double your payout')
         .addIntegerOption(option =>
             option
                 .setName('amount')
-                .setDescription('Amount of cash to gamble')
+                .setDescription('Amount of Crystals to wager')
                 .setRequired(true)
                 .setMinValue(1)
         ),
@@ -25,107 +25,104 @@ export default {
     execute: withErrorHandling(async (interaction, config, client) => {
         const deferred = await InteractionHelper.safeDefer(interaction);
         if (!deferred) return;
-            
-            const userId = interaction.user.id;
-            const guildId = interaction.guildId;
-            const betAmount = interaction.options.getInteger("amount");
-            const now = Date.now();
 
-            const userData = await getEconomyData(client, guildId, userId);
-            const lastGamble = userData.lastGamble || 0;
-            let cloverCount = userData.inventory["lucky_clover"] || 0;
-            let charmCount = userData.inventory["lucky_charm"] || 0;
+        const userId = interaction.user.id;
+        const guildId = interaction.guildId;
+        const betAmount = interaction.options.getInteger('amount');
+        const now = Date.now();
 
-            if (now < lastGamble + GAMBLE_COOLDOWN) {
-                const remaining = lastGamble + GAMBLE_COOLDOWN - now;
-                const minutes = Math.floor(remaining / (1000 * 60));
-                const seconds = Math.floor((remaining % (1000 * 60)) / 1000);
+        const userData = await getEconomyData(client, guildId, userId);
+        userData.inventory = userData.inventory || {};
 
-                throw createError(
-                    "Gamble cooldown active",
-                    ErrorTypes.RATE_LIMIT,
-                    `You need to cool down before gambling again. Wait **${minutes}m ${seconds}s**.`,
-                    { remaining, cooldownType: 'gamble' }
-                );
-            }
+        const lastGamble = userData.lastGamble || 0;
+        const cloverCount = userData.inventory.lucky_clover || 0;
+        const charmCount = userData.inventory.lucky_charm || 0;
 
-            if (userData.wallet < betAmount) {
-                throw createError(
-                    "Insufficient cash for gamble",
-                    ErrorTypes.VALIDATION,
-                    `You only have $${userData.wallet.toLocaleString()} cash, but you are trying to bet $${betAmount.toLocaleString()}.`,
-                    { required: betAmount, current: userData.wallet }
-                );
-            }
+        if (now < lastGamble + GAMBLE_COOLDOWN) {
+            const remaining = lastGamble + GAMBLE_COOLDOWN - now;
+            const minutes = Math.floor(remaining / (1000 * 60));
+            const seconds = Math.floor((remaining % (1000 * 60)) / 1000);
 
-            let winChance = BASE_WIN_CHANCE;
-            let cloverMessage = "";
-            let usedClover = false;
-            let usedCharm = false;
+            throw createError(
+                'Gamble cooldown active',
+                ErrorTypes.RATE_LIMIT,
+                `You need to cool down before wagering again. Wait **${minutes}m ${seconds}s**.`,
+                { remaining, cooldownType: 'gamble' }
+            );
+        }
 
-            if (cloverCount > 0) {
-                winChance += CLOVER_WIN_BONUS;
-                userData.inventory["lucky_clover"] -= 1;
-                cloverMessage = `\n🍀 **Lucky Clover Consumed:** Your win chance was boosted!`;
-                usedClover = true;
-            }
-            
-            else if (charmCount > 0) {
-                winChance += CHARM_WIN_BONUS;
-                userData.inventory["lucky_charm"] -= 1;
-                cloverMessage = `\n🍀 **Lucky Charm Used (${charmCount - 1} uses remaining):** Your win chance was boosted!`;
-                usedCharm = true;
-            }
+        if ((userData.wallet || 0) < betAmount) {
+            throw createError(
+                'Insufficient pouch Crystals for gamble',
+                ErrorTypes.VALIDATION,
+                `You only have **${formatCurrency(userData.wallet || 0)}** in your pouch, but you tried to wager **${formatCurrency(betAmount)}**.`,
+                { required: betAmount, current: userData.wallet || 0 }
+            );
+        }
 
-            const win = Math.random() < winChance;
-            let cashChange = 0;
-            let resultEmbed;
+        let winChance = BASE_WIN_CHANCE;
+        let boostMessage = '';
+        let usedClover = false;
+        let usedCharm = false;
 
-            if (win) {
-                const amountWon = Math.floor(betAmount * PAYOUT_MULTIPLIER);
-                // Net change: the bet is replaced by the payout (bet was at stake, not pre-deducted)
-                cashChange = amountWon - betAmount;
+        if (cloverCount > 0) {
+            winChance += CLOVER_WIN_BONUS;
+            userData.inventory.lucky_clover = cloverCount - 1;
+            boostMessage = '\n🍀 **Lucky Clover Consumed:** +12% win chance!';
+            usedClover = true;
+        } else if (charmCount > 0) {
+            winChance += CHARM_WIN_BONUS;
+            userData.inventory.lucky_charm = charmCount - 1;
+            boostMessage = `\n🔮 **Casino Lucky Charm Used (${charmCount - 1} left):** +8% win chance!`;
+            usedCharm = true;
+        }
 
-                resultEmbed = successEmbed(
-                    "🎉 You Won!",
-                    `You successfully gambled and turned your **$${betAmount.toLocaleString()}** bet into **$${amountWon.toLocaleString()}**!${cloverMessage}`,
-                );
-            } else {
-cashChange = -betAmount;
+        const win = Math.random() < winChance;
+        let cashChange = 0;
+        let resultEmbed;
 
-                resultEmbed = warningEmbed(
-                    "💔 You Lost...",
-                    `The dice rolled against you. You lost your **$${betAmount.toLocaleString()}** bet.`,
-                );
-            }
+        if (win) {
+            const amountWon = Math.floor(betAmount * PAYOUT_MULTIPLIER);
+            cashChange = amountWon - betAmount;
 
-            userData.wallet = (userData.wallet || 0) + cashChange;
-userData.lastGamble = now;
+            resultEmbed = successEmbed(
+                '🎰 Casino Win!',
+                `You won **${formatCurrency(amountWon)}** on a **${formatCurrency(betAmount)}** wager!${boostMessage}`
+            );
+        } else {
+            cashChange = -betAmount;
 
-            await setEconomyData(client, guildId, userId, userData);
+            resultEmbed = warningEmbed(
+                '🎲 House Took This Round',
+                `You lost your **${formatCurrency(betAmount)}** wager.${boostMessage}`
+            );
+        }
 
-            const newCash = userData.wallet;
+        userData.wallet = Math.max(0, (userData.wallet || 0) + cashChange);
+        userData.lastGamble = now;
 
-            resultEmbed.addFields({
-                name: "New Cash Balance",
-                value: `$${newCash.toLocaleString()}`,
-                inline: true,
+        await setEconomyData(client, guildId, userId, userData);
+
+        resultEmbed.addFields({
+            name: 'New Pouch Balance',
+            value: formatCurrency(userData.wallet),
+            inline: true,
+        });
+
+        if (usedClover) {
+            resultEmbed.setFooter({
+                text: `${userData.inventory.lucky_clover} Lucky Clovers left • Win chance: ${Math.round(winChance * 100)}%`,
             });
+        } else if (usedCharm) {
+            resultEmbed.setFooter({
+                text: `${userData.inventory.lucky_charm} Lucky Charm uses left • Win chance: ${Math.round(winChance * 100)}%`,
+            });
+        } else {
+            resultEmbed.setFooter({
+                text: `Next wager in 5m • Base win chance: ${Math.round(BASE_WIN_CHANCE * 100)}%`,
+            });
+        }
 
-            if (usedClover) {
-                resultEmbed.setFooter({
-                    text: `You have ${userData.inventory["lucky_clover"]} Lucky Clovers left. Win chance was ${Math.round(winChance * 100)}%.`,
-                });
-            } else if (usedCharm) {
-                resultEmbed.setFooter({
-                    text: `You have ${userData.inventory["lucky_charm"]} Lucky Charm uses left. Win chance was ${Math.round(winChance * 100)}%.`,
-                });
-            } else {
-                resultEmbed.setFooter({
-                    text: `Next gamble available in 5 minutes. Base win chance: ${Math.round(BASE_WIN_CHANCE * 100)}%.`,
-                });
-            }
-
-            await InteractionHelper.safeEditReply(interaction, { embeds: [resultEmbed] });
+        await InteractionHelper.safeEditReply(interaction, { embeds: [resultEmbed] });
     }, { command: 'gamble' })
 };
