@@ -119,6 +119,10 @@ export const tableStatements = [
         user_id VARCHAR(20),
         balance BIGINT DEFAULT 0,
         bank BIGINT DEFAULT 0,
+        job_tier INTEGER DEFAULT 1,
+        shifts_completed INTEGER DEFAULT 0,
+        shift_days INTEGER DEFAULT 0,
+        daily_streak INTEGER DEFAULT 0,
         data JSONB DEFAULT '{}',
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -206,10 +210,6 @@ export const UPDATE_TIMESTAMP_FUNCTION = `
     $$ language 'plpgsql';
 `;
 
-/**
- * Tables that carry an updated_at column maintained by the shared trigger.
- * `name` is the trigger identifier, `table` is the concrete table name.
- */
 export const triggerDefinitions = [
     { name: 'update_guilds_updated_at', table: t.guilds },
     { name: 'update_users_updated_at', table: t.users },
