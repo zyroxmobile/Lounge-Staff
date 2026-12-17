@@ -1,13 +1,26 @@
-// economyService.js
-
 import { logger } from '../utils/logger.js';
-import { getEconomyData, setEconomyData, getMaxBankCapacity } from '../utils/economy.js';
+import {
+  getEconomyData,
+  setEconomyData,
+  getMaxBankCapacity,
+  formatCurrency,
+  getJobTierConfig,
+  getShiftTypeConfig,
+} from '../utils/economy.js';
 import { createError, ErrorTypes } from '../utils/errorHandler.js';
 import { wrapServiceClassMethods } from '../utils/serviceErrorBoundary.js';
 
-class EconomyService {
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MISSED_SHIFT_WINDOW_MS = 36 * 60 * 60 * 1000;
 
-  static DAILY_COOLDOWN = 24 * 60 * 60 * 1000;
+function getUtcDayKey(timestampMs = Date.now()) {
+  const d = new Date(timestampMs);
+  return `${d.getUTCFullYear()}-${d.getUTCMonth() + 1}-${d.getUTCDate()}`;
+}
+
+class EconomyService {
+  static DAILY_COOLDOWN = DAY_MS;
+  static STREAK_GRACE_WINDOW = 48 * 60 * 60 * 1000;
   static WORK_COOLDOWN = 30 * 60 * 1000;
   static GAMBLE_COOLDOWN = 5 * 60 * 1000;
   static CRIME_COOLDOWN = 60 * 60 * 1000;
@@ -15,8 +28,10 @@ class EconomyService {
   static MINE_COOLDOWN = 60 * 60 * 1000;
   static FISH_COOLDOWN = 45 * 60 * 1000;
   static BEG_COOLDOWN = 30 * 60 * 1000;
-  
-  static DAILY_AMOUNT = 1000;
+
+  static DAILY_BASE_AMOUNT = 1000;
+  static DAILY_STREAK_BONUS_PER_DAY = 150;
+  static DAILY_MAX_STREAK_BONUS = 1500;
   static MAX_SAFE_INTEGER = Number.MAX_SAFE_INTEGER;
 
   static assertSafeBalance(value, context = {}) {
@@ -32,7 +47,7 @@ class EconomyService {
 
   static async claimDaily(client, guildId, userId) {
     logger.debug(`[ECONOMY_SERVICE] claimDaily requested`, { userId, guildId });
-    
+
     const userData = await getEconomyData(client, guildId, userId);
     if (!userData) {
       logger.error(`[ECONOMY_SERVICE] Failed to load economy data for daily`);
@@ -61,19 +76,48 @@ class EconomyService {
       );
     }
 
-    const earned = this.DAILY_AMOUNT;
+    const inventory = userData.inventory || {};
+    let streak = Number(userData.dailyStreak || 0);
+    let streakShieldUsed = false;
+
+    if (lastDaily > 0 && now - lastDaily > this.STREAK_GRACE_WINDOW) {
+      if ((inventory.streak_shield || 0) > 0) {
+        inventory.streak_shield -= 1;
+        userData.inventory = inventory;
+        streakShieldUsed = true;
+        streak += 1;
+      } else {
+        streak = 1;
+      }
+    } else {
+      streak += 1;
+    }
+
+    const streakBonus = Math.min(
+      this.DAILY_MAX_STREAK_BONUS,
+      Math.max(0, (streak - 1) * this.DAILY_STREAK_BONUS_PER_DAY)
+    );
+
+    const tierConfig = getJobTierConfig(userData.jobTier || 1);
+    const tierBonus = Math.round(this.DAILY_BASE_AMOUNT * ((tierConfig.tier - 1) * 0.1));
+    const earned = this.DAILY_BASE_AMOUNT + streakBonus + tierBonus;
+
     const nextWallet = (userData.wallet || 0) + earned;
     this.assertSafeBalance(nextWallet, { operation: 'claimDaily', userId, guildId });
+
     userData.wallet = nextWallet;
     userData.lastDaily = now;
+    userData.dailyStreak = streak;
 
     try {
       await setEconomyData(client, guildId, userId, userData);
-      
+
       logger.info(`[ECONOMY_TRANSACTION] Daily claimed`, {
         userId,
         guildId,
         amount: earned,
+        streak,
+        streakShieldUsed,
         newWallet: userData.wallet,
         timestamp: new Date().toISOString(),
         source: 'claim_daily'
@@ -81,6 +125,10 @@ class EconomyService {
 
       return {
         earned,
+        streak,
+        streakBonus,
+        tierBonus,
+        streakShieldUsed,
         newWallet: userData.wallet,
         nextClaimTime: new Date(now + this.DAILY_COOLDOWN)
       };
@@ -97,6 +145,143 @@ class EconomyService {
         { userId, guildId }
       );
     }
+  }
+
+  static async completeWorkShift(client, guildId, userId, options = {}) {
+    const now = Date.now();
+    const userData = await getEconomyData(client, guildId, userId);
+    if (!userData) {
+      throw createError(
+        "Failed to load economy data for work",
+        ErrorTypes.DATABASE,
+        "Failed to load your economy data. Please try again later.",
+        { userId, guildId }
+      );
+    }
+
+    const cooldownMs = options.cooldownMs ?? this.WORK_COOLDOWN;
+    const lastWork = userData.lastWork || 0;
+    const inventory = { ...(userData.inventory || {}) };
+    const extraShifts = inventory.extra_work || 0;
+    const hasLaptop = (inventory.laptop || 0) > 0;
+
+    let usedConsumable = false;
+    if (now < lastWork + cooldownMs) {
+      if (extraShifts > 0) {
+        inventory.extra_work = extraShifts - 1;
+        usedConsumable = true;
+      } else {
+        const remaining = lastWork + cooldownMs - now;
+        throw createError(
+          "Work cooldown active",
+          ErrorTypes.RATE_LIMIT,
+          `Your shift cooldown is still active! Wait **${this.formatDuration(remaining)}** or use an **Overtime Shift Pass**.`,
+          { timeRemaining: remaining, cooldownType: 'work' }
+        );
+      }
+    }
+
+    let currentTier = Number(userData.jobTier || 1);
+    let shiftsCompleted = Number(userData.shiftsCompleted || 0);
+    let shiftDays = Number(userData.shiftDays || 0);
+    let demoted = false;
+    let demotionReason = null;
+    let streakShieldSavedDemotion = false;
+
+    if (lastWork > 0 && now - lastWork > MISSED_SHIFT_WINDOW_MS && currentTier > 1) {
+      if ((inventory.streak_shield || 0) > 0) {
+        inventory.streak_shield -= 1;
+        streakShieldSavedDemotion = true;
+      } else {
+        currentTier -= 1;
+        shiftsCompleted = 0;
+        shiftDays = 0;
+        demoted = true;
+        demotionReason = 'Missed scheduled shift window';
+      }
+    }
+
+    const tierConfig = getJobTierConfig(currentTier);
+    const shiftConfig = getShiftTypeConfig(options.shiftType);
+    const roleTitle = userData.jobRole || tierConfig.roles[Math.floor(Math.random() * tierConfig.roles.length)];
+
+    const basePay = Math.floor(Math.random() * (tierConfig.maxPay - tierConfig.minPay + 1)) + tierConfig.minPay;
+    let earned = Math.round(basePay * shiftConfig.payMultiplier);
+
+    let laptopBonusApplied = false;
+    if (hasLaptop) {
+      earned = Math.round(earned * 1.5);
+      laptopBonusApplied = true;
+    }
+
+    shiftsCompleted += shiftConfig.shiftCredit;
+    const todayKey = getUtcDayKey(now);
+    if (userData.lastShiftDayKey !== todayKey) {
+      shiftDays += 1;
+      userData.lastShiftDayKey = todayKey;
+    }
+
+    let promoted = false;
+    let newTierConfig = tierConfig;
+    if (
+      tierConfig.shiftsToPromote !== null &&
+      tierConfig.daysToPromote !== null &&
+      shiftsCompleted >= tierConfig.shiftsToPromote &&
+      shiftDays >= tierConfig.daysToPromote
+    ) {
+      currentTier += 1;
+      shiftsCompleted = 0;
+      shiftDays = 0;
+      promoted = true;
+      newTierConfig = getJobTierConfig(currentTier);
+    }
+
+    const nextWallet = (userData.wallet || 0) + earned;
+    this.assertSafeBalance(nextWallet, { operation: 'completeWorkShift', userId, guildId });
+
+    userData.wallet = nextWallet;
+    userData.lastWork = now;
+    userData.jobTier = currentTier;
+    userData.jobRole = promoted ? newTierConfig.roles[0] : roleTitle;
+    userData.shiftsCompleted = shiftsCompleted;
+    userData.shiftDays = shiftDays;
+    userData.inventory = inventory;
+
+    await setEconomyData(client, guildId, userId, userData);
+
+    logger.info(`[ECONOMY_TRANSACTION] Work shift completed`, {
+      userId,
+      guildId,
+      earned,
+      jobRole: userData.jobRole,
+      tier: currentTier,
+      shiftType: shiftConfig.id,
+      promoted,
+      demoted,
+      usedConsumable,
+      laptopBonusApplied,
+      newWallet: userData.wallet,
+    });
+
+    return {
+      earned,
+      jobRole: userData.jobRole,
+      tier: currentTier,
+      tierTitle: (promoted ? newTierConfig : tierConfig).title,
+      shiftLabel: shiftConfig.label,
+      shiftsCompleted,
+      shiftDays,
+      shiftsNeeded: (promoted ? newTierConfig : tierConfig).shiftsToPromote,
+      daysNeeded: (promoted ? newTierConfig : tierConfig).daysToPromote,
+      promoted,
+      demoted,
+      demotionReason,
+      streakShieldSavedDemotion,
+      usedConsumable,
+      laptopBonusApplied,
+      newWallet: userData.wallet,
+      nextWorkTimestamp: now + cooldownMs,
+    };
   }
 
   static async transferMoney(client, guildId, senderId, receiverId, amount) {
@@ -154,7 +339,7 @@ class EconomyService {
       throw createError(
         "Insufficient funds",
         ErrorTypes.VALIDATION,
-        `You only have **$${senderData.wallet.toLocaleString()}** in cash.`,
+        `You only have **${formatCurrency(senderData.wallet)}** in cash.`,
         { required: amount, available: senderData.wallet, senderId }
       );
     }
@@ -170,25 +355,21 @@ class EconomyService {
     receiverData.wallet = receiverNext;
 
     try {
-      
       await setEconomyData(client, guildId, senderId, senderData);
-      
+
       try {
-        
         await setEconomyData(client, guildId, receiverId, receiverData);
       } catch (receiverError) {
-        
         logger.error(`[ECONOMY_CRITICAL] Failed to credit receiver ${receiverId}. Attempting rollback for sender ${senderId}...`, receiverError);
-        
+
         senderData.wallet = walletBefore;
         try {
           await setEconomyData(client, guildId, senderId, senderData);
           logger.info(`[ECONOMY_ROLLBACK] Successfully rolled back sender ${senderId} after receiver credit failure.`);
         } catch (rollbackError) {
           logger.error(`[ECONOMY_FATAL] ROLLBACK FAILED for sender ${senderId}! Data is now inconsistent.`, rollbackError);
-          
         }
-        
+
         throw receiverError;
       }
 
@@ -279,7 +460,7 @@ class EconomyService {
       throw createError(
         "Insufficient funds",
         ErrorTypes.VALIDATION,
-        `You only have **$${balanceBefore.toLocaleString()}**.`,
+        `You only have **${formatCurrency(balanceBefore)}**.`,
         { required: amount, available: balanceBefore, reason }
       );
     }
@@ -312,7 +493,7 @@ class EconomyService {
       throw createError(
         "Insufficient cash",
         ErrorTypes.VALIDATION,
-        `You only have **$${userData.wallet.toLocaleString()}** in cash.`,
+        `You only have **${formatCurrency(userData.wallet)}** in cash.`,
         { required: amount, available: userData.wallet }
       );
     }
@@ -322,7 +503,7 @@ class EconomyService {
       throw createError(
         "Bank capacity exceeded",
         ErrorTypes.VALIDATION,
-        `Your bank can only hold **$${maxBank.toLocaleString()}**. You would exceed capacity by **$${(currentBank + amount - maxBank).toLocaleString()}**.`,
+        `Your bank can only hold **${formatCurrency(maxBank)}**. You would exceed capacity by **${formatCurrency(currentBank + amount - maxBank)}**.`,
         { capacity: maxBank, current: currentBank, requested: amount }
       );
     }
@@ -360,7 +541,7 @@ class EconomyService {
       throw createError(
         "Insufficient bank balance",
         ErrorTypes.VALIDATION,
-        `You only have **$${bank.toLocaleString()}** in your bank.`,
+        `You only have **${formatCurrency(bank)}** in your bank.`,
         { required: amount, available: bank }
       );
     }
