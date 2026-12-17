@@ -1,5 +1,3 @@
-// schemas.js
-
 import { z } from 'zod';
 import { createError, ErrorTypes } from './errorHandler.js';
 
@@ -24,7 +22,6 @@ export const LoggingConfigSchema = z
     channels: LoggingChannelsSchema.optional(),
     ignore: LogIgnoreSchema.optional(),
     enabledEvents: z.record(z.boolean()).default({}),
-    // legacy flat fields — accepted on parse, stripped on normalize
     channelId: z.string().nullable().optional(),
   })
   .default({ enabled: false, enabledEvents: {} });
@@ -85,6 +82,11 @@ export const EconomyDataSchema = z
     wallet: z.number().nonnegative().default(0),
     bank: z.number().nonnegative().default(0),
     bankLevel: z.number().int().nonnegative().default(0),
+    jobTier: z.number().int().min(1).max(10).default(1),
+    jobRole: z.string().nullable().default(null),
+    shiftsCompleted: z.number().int().nonnegative().default(0),
+    shiftDays: z.number().int().nonnegative().default(0),
+    lastShiftDayKey: z.string().nullable().default(null),
     dailyStreak: z.number().int().nonnegative().default(0),
     lastDaily: z.number().int().nonnegative().default(0),
     lastWeekly: z.number().int().nonnegative().default(0),
@@ -96,6 +98,7 @@ export const EconomyDataSchema = z
     xp: z.number().int().nonnegative().default(0),
     level: z.number().int().nonnegative().default(1),
     inventory: z.record(z.any()).default({}),
+    upgrades: z.record(z.any()).default({}),
     cooldowns: z.record(z.number().int().nonnegative()).default({})
   })
   .passthrough();
