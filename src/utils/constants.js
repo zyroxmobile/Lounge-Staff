@@ -1,9 +1,12 @@
-// constants.js
-
 export const DEFAULT_ECONOMY_DATA = {
     wallet: 0,
     bank: 0,
     bankLevel: 0,
+    jobTier: 1,
+    jobRole: null,
+    shiftsCompleted: 0,
+    shiftDays: 0,
+    lastShiftDayKey: null,
     xp: 0,
     level: 1,
     lastDaily: 0,
@@ -42,9 +45,9 @@ export const DEFAULT_GUILD_CONFIG = {
 };
 
 export const INTERACTION_TIMEOUTS = {
-    EXPIRE: 15 * 60 * 1000,  
-    DEFER_TIMEOUT: 3000,      
-    REPLY_TIMEOUT: 3000       
+    EXPIRE: 15 * 60 * 1000,
+    DEFER_TIMEOUT: 3000,
+    REPLY_TIMEOUT: 3000
 };
 
 export const STORAGE_LIMITS = {
