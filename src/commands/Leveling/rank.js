@@ -1,4 +1,12 @@
-import { SlashCommandBuilder, EmbedBuilder, MessageFlags } from 'discord.js';
+import {
+  SlashCommandBuilder,
+  EmbedBuilder,
+  MessageFlags,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ComponentType,
+} from 'discord.js';
 import { logger } from '../../utils/logger.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
 import {
@@ -12,6 +20,58 @@ import { generateRankCardAttachment } from '../../utils/levelingCard.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
 const EMERALD_COLOR = '#2ECC71';
+
+function buildProfileUrl(guildId, userId) {
+  const base = (process.env.RANK_PROFILE_BASE_URL || process.env.LEVEL_PROFILE_URL || '').trim();
+  if (!base) return null;
+  const normalized = base.replace(/\/+$/, '');
+  return `${normalized}/users/${encodeURIComponent(userId)}?guild=${encodeURIComponent(guildId)}`;
+}
+
+function buildActionRows({ guildId, userId, isTextMode, disabled = false }) {
+  const toggleId = `rank_mode_${guildId}_${userId}`;
+  const toggleBtn = new ButtonBuilder()
+    .setCustomId(toggleId)
+    .setLabel(isTextMode ? 'Card mode' : 'Text mode')
+    .setStyle(ButtonStyle.Secondary)
+    .setDisabled(disabled);
+
+  const buttons = [toggleBtn];
+  const profileUrl = buildProfileUrl(guildId, userId);
+  if (profileUrl) {
+    buttons.push(
+      new ButtonBuilder()
+        .setLabel('Profile')
+        .setStyle(ButtonStyle.Link)
+        .setURL(profileUrl)
+    );
+  }
+
+  return [new ActionRowBuilder().addComponents(buttons)];
+}
+
+function buildTextModeEmbed({ member, targetUser, stats, rank, xpNeeded, progress }) {
+  const xpRemaining = Math.max(0, xpNeeded - stats.xp);
+  const progressBar = createProgressBar(progress, 16);
+  const lines = [
+    `**Level ${stats.level}** · Rank **${rank > 0 ? `#${rank}` : 'Unranked'}** · Prestige **${stats.prestige}**`,
+    `${progressBar} **${progress}%** (${stats.xp.toLocaleString()} / ${xpNeeded.toLocaleString()} XP)`,
+    `${xpRemaining.toLocaleString()} XP to Level ${stats.level + 1}`,
+    `Lifetime XP: **${stats.totalXp.toLocaleString()}** · Current XP: **${stats.xp.toLocaleString()}**`,
+  ];
+
+  if (typeof stats.messagesCount === 'number') {
+    lines.push(`XP-earning messages: **${stats.messagesCount.toLocaleString()}**`);
+  }
+
+  return new EmbedBuilder()
+    .setColor(EMERALD_COLOR)
+    .setAuthor({
+      name: `${member.displayName} (@${targetUser.username})`,
+      iconURL: targetUser.displayAvatarURL({ forceStatic: true }),
+    })
+    .setDescription(lines.join('\n'));
+}
 
 export default {
   data: new SlashCommandBuilder()
@@ -58,25 +118,26 @@ export default {
       }
 
       const userData = await getUserLevelData(client, interaction.guildId, targetUser.id);
-      const safeUserData = {
+      const rawMessages = userData?.messages ?? userData?.messageCount ?? userData?.xpMessages ?? null;
+      const stats = {
         level: Number(userData?.level ?? 0),
         xp: Number(userData?.xp ?? 0),
-        totalXp: Number(userData?.totalXp ?? userData?.xp ?? 0),
+        totalXp: Number(userData?.totalXp ?? userData?.lifetimeXp ?? userData?.xp ?? 0),
+        prestige: Number(userData?.prestige ?? 0),
+        messagesCount:
+          typeof rawMessages === 'number' && Number.isFinite(rawMessages) ? rawMessages : null,
       };
 
-      const xpNeeded = Math.max(1, getXpForLevel(safeUserData.level + 1) || 100);
+      const xpNeeded = Math.max(1, getXpForLevel(stats.level + 1) || 100);
       const progress =
-        safeUserData.xp >= 0
-          ? Math.max(0, Math.min(100, Math.floor((safeUserData.xp / xpNeeded) * 100)))
+        stats.xp >= 0
+          ? Math.max(0, Math.min(100, Math.floor((stats.xp / xpNeeded) * 100)))
           : 0;
-      const progressBar = createProgressBar(progress, 20);
 
       let rank = Number(userData?.rank) || 0;
-
       if (!rank) {
         rank = await getCachedUserRank(client, interaction.guildId, targetUser.id).catch(() => 0);
       }
-
       if (!rank) {
         let leaderboard = await getLeaderboard(client, interaction.guildId, 500).catch(() => []);
         if (!Array.isArray(leaderboard) || leaderboard.length === 0) {
@@ -91,68 +152,100 @@ export default {
           return Number(b?.xp ?? 0) - Number(a?.xp ?? 0);
         });
         const idx = sorted.findIndex((entry) => String(entry.userId) === String(targetUser.id));
-        if (idx !== -1) {
-          rank = idx + 1;
-        }
+        if (idx !== -1) rank = idx + 1;
       }
 
       const cardAttachment = await generateRankCardAttachment({
         user: targetUser,
         displayName: member.displayName,
-        level: safeUserData.level,
-        xp: safeUserData.xp,
+        level: stats.level,
+        xp: stats.xp,
         xpNeeded,
-        totalXp: safeUserData.totalXp,
+        totalXp: stats.totalXp,
         rank: rank > 0 ? rank : null,
+        prestige: stats.prestige,
+        messagesCount: stats.messagesCount,
       });
 
-      if (cardAttachment) {
+      let isTextMode = !cardAttachment;
+      const components = buildActionRows({
+        guildId: interaction.guildId,
+        userId: targetUser.id,
+        isTextMode,
+      });
+
+      const renderPayload = (textMode, disabled = false) => {
+        const rows = buildActionRows({
+          guildId: interaction.guildId,
+          userId: targetUser.id,
+          isTextMode: textMode,
+          disabled,
+        });
+
+        if (textMode || !cardAttachment) {
+          return {
+            embeds: [
+              buildTextModeEmbed({
+                member,
+                targetUser,
+                stats,
+                rank,
+                xpNeeded,
+                progress,
+              }),
+            ],
+            files: [],
+            components: rows,
+          };
+        }
+
         const fileName = cardAttachment.name || 'rank-card.png';
         cardAttachment.setName(fileName);
-
         const embed = new EmbedBuilder()
           .setColor(EMERALD_COLOR)
           .setTitle(`${member.displayName}'s Rank Card`)
           .setImage(`attachment://${fileName}`);
 
-        await InteractionHelper.safeEditReply(interaction, {
+        return {
           embeds: [embed],
           files: [cardAttachment],
-        });
-      } else {
-        const embed = new EmbedBuilder()
-          .setTitle(`${member.displayName}'s Rank`)
-          .setThumbnail(member.displayAvatarURL({ dynamic: true }))
-          .addFields(
-            {
-              name: 'Rank',
-              value: rank > 0 ? `#${rank}` : 'Unranked',
-              inline: true,
-            },
-            {
-              name: 'Level',
-              value: safeUserData.level.toString(),
-              inline: true,
-            },
-            {
-              name: 'XP',
-              value: `${safeUserData.xp}/${xpNeeded}`,
-              inline: true,
-            },
-            {
-              name: 'Total XP',
-              value: safeUserData.totalXp.toString(),
-              inline: true,
-            },
-            {
-              name: `Progress to Level ${safeUserData.level + 1}`,
-              value: `${progressBar} ${progress}%`,
-            }
-          )
-          .setColor(EMERALD_COLOR);
+          components: rows,
+        };
+      };
 
-        await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
-      }
+      const replyMessage = await InteractionHelper.safeEditReply(interaction, renderPayload(isTextMode));
+      if (!replyMessage?.createMessageComponentCollector) return;
+
+      const toggleCustomId = `rank_mode_${interaction.guildId}_${targetUser.id}`;
+      const collector = replyMessage.createMessageComponentCollector({
+        componentType: ComponentType.Button,
+        filter: (btn) => btn.customId === toggleCustomId,
+        time: 180_000,
+      });
+
+      collector.on('collect', async (btnInteraction) => {
+        if (btnInteraction.user.id !== interaction.user.id) {
+          await btnInteraction.reply({
+            content: 'Only the person who ran `/rank` can toggle view mode.',
+            flags: MessageFlags.Ephemeral,
+          });
+          return;
+        }
+
+        isTextMode = !isTextMode;
+        await btnInteraction.update(renderPayload(isTextMode));
+      });
+
+      collector.on('end', async () => {
+        await InteractionHelper.safeEditReply(interaction, {
+          components: buildActionRows({
+            guildId: interaction.guildId,
+            userId: targetUser.id,
+            isTextMode,
+            disabled: true,
+          }),
+        }).catch(() => {});
+      });
 
       logger.debug(`Rank checked for user ${targetUser.id} in guild ${interaction.guildId}`);
     } catch (error) {
