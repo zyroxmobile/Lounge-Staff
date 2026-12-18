@@ -189,8 +189,7 @@ export const botConfig = {
     cooldowns: {
       daily: 24 * 60 * 60 * 1000,
       work: 30 * 60 * 1000,
-      crime: 1.5 * 60 * 60 * 1000,
-      rob: 2 * 60 * 60 * 1000,
+      heist: 60 * 60 * 1000,
     },
 
     // Chance to succeed when robbing (0.35 = 35%).
