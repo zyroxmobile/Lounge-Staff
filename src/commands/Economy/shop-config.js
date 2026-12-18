@@ -5,15 +5,15 @@ export default {
     slashOnly: true,
     data: new SlashCommandBuilder()
         .setName('shop-config')
-        .setDescription('Configure shop settings. (Manage Server required)')
+        .setDescription('Configure Crystal shop settings. (Manage Server required)')
         .addSubcommand(subcommand =>
             subcommand
                 .setName('setrole')
-                .setDescription('Set the Discord role granted when the Premium Role shop item is purchased.')
+                .setDescription('Set the Discord role granted when the VIP / Premium Role item is purchased.')
                 .addRoleOption(option =>
                     option
                         .setName('role')
-                        .setDescription('The role to grant for Premium Role purchases.')
+                        .setDescription('The role to grant for VIP / Premium Role purchases.')
                         .setRequired(true),
                 ),
         ),
@@ -26,3 +26,5 @@ export default {
         }
     },
 };
+
+
