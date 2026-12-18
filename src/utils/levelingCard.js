@@ -136,7 +136,17 @@ async function fetchAvatarJimp(user, size = 128, timeoutMs = 1500) {
   }
 }
 
-export async function generateRankCardAttachment({ user, displayName, level, xp, xpNeeded, totalXp, rank }) {
+export async function generateRankCardAttachment({
+  user,
+  displayName,
+  level,
+  xp,
+  xpNeeded,
+  totalXp,
+  rank,
+  prestige = 0,
+  messagesCount = null,
+}) {
   try {
     const width = 820;
     const height = 240;
@@ -176,7 +186,13 @@ export async function generateRankCardAttachment({ user, displayName, level, xp,
     });
 
     drawProgressBar(card, 204, 148, 410, 20, pct, THEME.accent);
-    card.print({ font: bodyFont, x: 204, y: 178, text: `Progress: ${pct}%` });
+
+    const metaParts = [`Progress: ${pct}%`];
+    if (Number(prestige) > 0) metaParts.push(`Prestige ${Number(prestige)}`);
+    if (typeof messagesCount === 'number' && Number.isFinite(messagesCount)) {
+      metaParts.push(`${formatCompact(messagesCount)} msgs`);
+    }
+    card.print({ font: bodyFont, x: 204, y: 178, text: metaParts.join('   |   ') });
 
     const rankNum = Number(rank);
     const boxW = 136;
