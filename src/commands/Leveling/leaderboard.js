@@ -13,7 +13,7 @@ import {
 } from 'discord.js';
 import { logger } from '../../utils/logger.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
-import { getLevelingConfig } from '../../services/leveling/leveling.js';
+import { getLevelingConfig, getXpToNextLevel } from '../../services/leveling/leveling.js';
 import { getWeeklyXpCountdown, getMonthlyXpCountdown } from '../../services/leveling/xpSystem.js';
 import {
   LEADERBOARD_MODES,
@@ -163,15 +163,32 @@ async function renderPage({ client, guild, mode, slice, start, rangeEnd, page, t
 
   const cardEntries = slice.map((entry) => {
     const { member, user } = users.get(entry.userId);
+
+    let primary;
+    let secondary;
+    let barPct;
+    if (mode === 'total') {
+      // Same numbers as /rank: the bar is progress through the member's CURRENT level.
+      const needed = getXpToNextLevel(entry.level);
+      barPct = Math.max(0, Math.min(100, Math.floor((entry.xp / needed) * 100)));
+      primary = `LVL ${entry.level}  |  ${compact(entry.totalXp)} total`;
+      secondary = `${compact(entry.xp)} / ${compact(needed)} XP (${barPct}%)`;
+    } else {
+      // Weekly / monthly: the bar is XP gained compared with the leader of that period.
+      barPct = topValue > 0 ? Math.round((entry.value / topValue) * 100) : 0;
+      primary = `LVL ${entry.level}`;
+      secondary = `+${compact(entry.value)} XP ${mode === 'weekly' ? 'this week' : 'this month'}`;
+    }
+
     return {
       rank: entry.rank,
       userId: entry.userId,
       user,
       displayName: member?.displayName || user?.globalName || user?.username || null,
       level: entry.level,
-      primary: `LVL ${entry.level}`,
-      secondary: mode === 'total' ? `${compact(entry.totalXp)} XP total` : `+${compact(entry.value)} XP`,
-      barPct: topValue > 0 ? Math.round((entry.value / topValue) * 100) : 0,
+      primary,
+      secondary,
+      barPct,
     };
   });
 
