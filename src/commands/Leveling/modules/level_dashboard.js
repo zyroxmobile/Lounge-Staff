@@ -13,16 +13,23 @@ import {
     ButtonStyle,
     ChannelType,
     MessageFlags,
-    ComponentType,
     EmbedBuilder,
 } from 'discord.js';
 import { InteractionHelper } from '../../../utils/interactionHelper.js';
 import { successEmbed } from '../../../utils/embeds.js';
 import { logger } from '../../../utils/logger.js';
 import { TitanBotError, ErrorTypes, replyUserError } from '../../../utils/errorHandler.js';
-import { getLevelingConfig, saveLevelingConfig } from '../../../services/leveling/leveling.js';
+import {
+    getLevelingConfig,
+    saveLevelingConfig,
+    normalizeRoleRewardRules,
+    normalizeCurveConfig,
+    XP_CURVES,
+} from '../../../services/leveling/leveling.js';
 import { botHasPermission } from '../../../utils/permissionGuard.js';
 import { startDashboardSession } from '../../../utils/dashboardSession.js';
+
+const EMERALD_COLOR = '#2ECC71';
 
 function buildDashboardEmbed(cfg, guild) {
     const channel = cfg.levelUpChannel ? `<#${cfg.levelUpChannel}>` : '`Not set`';
@@ -32,30 +39,53 @@ function buildDashboardEmbed(cfg, guild) {
     const rawMsg = cfg.levelUpMessage || '{user} has leveled up to level {level}!';
     const msgPreview = `\`${rawMsg.length > 60 ? rawMsg.substring(0, 60) + '…' : rawMsg}\``;
 
-    const rewards = cfg.roleRewards ?? {};
-    const rewardEntries = Object.entries(rewards).sort(([a], [b]) => Number(a) - Number(b));
-    const rewardsValue = rewardEntries.length > 0
-        ? rewardEntries.map(([lvl, roleId]) => `Level **${lvl}** → <@&${roleId}>`).join('\n')
+    const curve = normalizeCurveConfig(cfg.curveConfig || {});
+    const curveSummary = `${curve.curve} (base ${curve.baseXp}, mult ${curve.multiplier}, step ${curve.linearStep}, cap ${curve.maxLevel ?? '∞'})`;
+
+    const boosts = cfg.xpBoosts || {};
+    const stackingPolicy = boosts.stackingPolicy || cfg.boostStackingPolicy || 'highest';
+    const xpCap = boosts.maxXpPerAward ?? cfg.maxXpPerAward ?? 'None';
+    const roleBoostCount = Object.keys(boosts.roles || cfg.roleMultipliers || {}).length;
+    const channelBoostCount = Object.keys(boosts.channels || cfg.channelMultipliers || {}).length;
+    const eventBoostCount = Array.isArray(boosts.events) ? boosts.events.length : 0;
+
+    const reactionXpEnabled = cfg.reactionXp?.enabled !== false && cfg.sources?.reaction !== false;
+    const voiceXpEnabled = cfg.voiceXp?.enabled !== false && cfg.sources?.voice !== false;
+
+    const rules = normalizeRoleRewardRules(cfg.roleRewardRules, cfg.roleRewards);
+    const rewardsValue = rules.length > 0
+        ? rules
+            .slice(0, 12)
+            .map((r) => {
+                const flags = [
+                    r.stackable === false ? 'non-stackable' : 'stackable',
+                    r.removePrevious ? 'removes-prev' : null,
+                ].filter(Boolean).join(', ');
+                return `Level **${r.level}** → <@&${r.roleId}> *(${flags})*`;
+            })
+            .join('\n')
         : '`None configured`';
 
     const ignoredChannels = cfg.ignoredChannels ?? [];
     const ignoredRoles = cfg.ignoredRoles ?? [];
-    const ignoredChValue = ignoredChannels.length > 0 ? ignoredChannels.map(id => `<#${id}>`).join(',') : '`None`';
-    const ignoredRoValue = ignoredRoles.length > 0 ? ignoredRoles.map(id => `<@&${id}>`).join(',') : '`None`';
+    const ignoredChValue = ignoredChannels.length > 0 ? ignoredChannels.map(id => `<#${id}>`).join(', ') : '`None`';
+    const ignoredRoValue = ignoredRoles.length > 0 ? ignoredRoles.map(id => `<@&${id}>`).join(', ') : '`None`';
 
     return new EmbedBuilder()
         .setTitle('⚡ Leveling System Dashboard')
         .setDescription(`Manage leveling settings for **${guild.name}**.\nSelect an option below to modify a setting.`)
-        .setColor(getColor('info'))
+        .setColor(getColor('info') || EMERALD_COLOR)
         .addFields(
             { name: 'Level-up Channel', value: channel, inline: true },
             { name: 'System Status', value: cfg.enabled ? '**Enabled**' : '**Disabled**', inline: true },
             { name: 'Announcements', value: cfg.announceLevelUp !== false ? '**Enabled**' : '**Disabled**', inline: true },
             { name: 'XP per Message', value: `\`${xpMin} – ${xpMax}\``, inline: true },
             { name: 'XP Cooldown', value: `\`${cooldown}s\``, inline: true },
-            { name: '\u200B', value: '\u200B', inline: true },
+            { name: 'XP Sources', value: `Reaction: **${reactionXpEnabled ? 'On' : 'Off'}** • Voice: **${voiceXpEnabled ? 'On' : 'Off'}**`, inline: true },
+            { name: 'Progression Curve', value: `\`${curveSummary}\``, inline: false },
+            { name: 'Boost Stacking & Caps', value: `Policy: **${stackingPolicy}** • Cap: **${xpCap}** • Rules: ${roleBoostCount} role, ${channelBoostCount} ch, ${eventBoostCount} event`, inline: false },
             { name: 'Level-up Message', value: msgPreview, inline: false },
-            { name: 'Role Rewards', value: rewardsValue, inline: false },
+            { name: 'Multi-Role Rewards', value: rewardsValue, inline: false },
             { name: 'Ignored Channels', value: ignoredChValue, inline: true },
             { name: 'Ignored Roles', value: ignoredRoValue, inline: true },
         )
@@ -89,31 +119,44 @@ function buildSelectMenu(guildId) {
                 .setValue('xp_cooldown')
                 .setEmoji('⏱️'),
             new StringSelectMenuOptionBuilder()
-                .setLabel('Add Role Reward')
-                .setDescription('Award a role when a user reaches a specific level')
+                .setLabel('Progression Curve (P3)')
+                .setDescription('Configure linear, exponential, or flat XP curve & cap')
+                .setValue('curve_config')
+                .setEmoji('📈'),
+            new StringSelectMenuOptionBuilder()
+                .setLabel('Boost Stacking & Cap (P1)')
+                .setDescription('Set highest, additive, or multiplicative boost policy')
+                .setValue('boost_policy')
+                .setEmoji('🚀'),
+            new StringSelectMenuOptionBuilder()
+                .setLabel('Add Role Reward Rule (P4)')
+                .setDescription('Award a role at a level with stacking/removal options')
                 .setValue('role_reward_add')
                 .setEmoji('🏆'),
             new StringSelectMenuOptionBuilder()
                 .setLabel('Remove Role Reward')
-                .setDescription('Remove a role reward from a specific level')
+                .setDescription('Remove a role reward rule from a specific level')
                 .setValue('role_reward_remove')
-                .setEmoji('\ud83d\uddd1\ufe0f'),
+                .setEmoji('🗑️'),
             new StringSelectMenuOptionBuilder()
                 .setLabel('Ignored Channels')
                 .setDescription('Toggle channels where XP will not be awarded')
                 .setValue('ignore_channels')
-                .setEmoji('\ud83d\udeab'),
+                .setEmoji('🚫'),
             new StringSelectMenuOptionBuilder()
                 .setLabel('Ignored Roles')
                 .setDescription('Toggle roles that will not receive XP')
                 .setValue('ignore_roles')
-                .setEmoji('\ud83d\udeab'),
+                .setEmoji('🚫'),
         );
 }
 
 function buildButtonRow(cfg, guildId, disabled = false) {
     const announceOn = cfg.announceLevelUp !== false;
     const systemOn = cfg.enabled !== false;
+    const reactionOn = cfg.reactionXp?.enabled !== false && cfg.sources?.reaction !== false;
+    const voiceOn = cfg.voiceXp?.enabled !== false && cfg.sources?.voice !== false;
+
     return new ActionRowBuilder().addComponents(
         new ButtonBuilder()
             .setCustomId(`level_cfg_toggle_announce_${guildId}`)
@@ -126,6 +169,18 @@ function buildButtonRow(cfg, guildId, disabled = false) {
             .setLabel('Leveling')
             .setStyle(systemOn ? ButtonStyle.Success : ButtonStyle.Danger)
             .setEmoji('⚡')
+            .setDisabled(disabled),
+        new ButtonBuilder()
+            .setCustomId(`level_cfg_toggle_reaction_${guildId}`)
+            .setLabel('Reaction XP')
+            .setStyle(reactionOn ? ButtonStyle.Success : ButtonStyle.Secondary)
+            .setEmoji('✨')
+            .setDisabled(disabled),
+        new ButtonBuilder()
+            .setCustomId(`level_cfg_toggle_voice_${guildId}`)
+            .setLabel('Voice XP')
+            .setStyle(voiceOn ? ButtonStyle.Success : ButtonStyle.Secondary)
+            .setEmoji('🎙️')
             .setDisabled(disabled),
     );
 }
@@ -156,6 +211,13 @@ export default {
                 );
             }
 
+            const buttonIds = new Set([
+                `level_cfg_toggle_announce_${guildId}`,
+                `level_cfg_toggle_system_${guildId}`,
+                `level_cfg_toggle_reaction_${guildId}`,
+                `level_cfg_toggle_voice_${guildId}`,
+            ]);
+
             await startDashboardSession({
                 interaction,
                 embeds: [buildDashboardEmbed(cfg, interaction.guild)],
@@ -164,9 +226,7 @@ export default {
                     new ActionRowBuilder().addComponents(buildSelectMenu(guildId)),
                 ],
                 selectMenuId: `level_cfg_${guildId}`,
-                buttonMatcher: (customId) =>
-                    customId === `level_cfg_toggle_announce_${guildId}` ||
-                    customId === `level_cfg_toggle_system_${guildId}`,
+                buttonMatcher: (customId) => buttonIds.has(customId),
                 onSelect: async (selectInteraction) => {
                     const selectedOption = selectInteraction.values[0];
                     switch (selectedOption) {
@@ -181,6 +241,12 @@ export default {
                             break;
                         case 'xp_cooldown':
                             await handleXpCooldown(selectInteraction, interaction, cfg, guildId, client);
+                            break;
+                        case 'curve_config':
+                            await handleCurveConfig(selectInteraction, interaction, cfg, guildId, client);
+                            break;
+                        case 'boost_policy':
+                            await handleBoostPolicy(selectInteraction, interaction, cfg, guildId, client);
                             break;
                         case 'role_reward_add':
                             await handleRoleRewardAdd(selectInteraction, interaction, cfg, guildId, client);
@@ -198,9 +264,8 @@ export default {
                 },
                 onButton: async (btnInteraction) => {
                     await btnInteraction.deferUpdate().catch(() => null);
-                    const isAnnounce = btnInteraction.customId === `level_cfg_toggle_announce_${guildId}`;
 
-                    if (isAnnounce) {
+                    if (btnInteraction.customId === `level_cfg_toggle_announce_${guildId}`) {
                         cfg.announceLevelUp = cfg.announceLevelUp === false;
                         await saveLevelingConfig(client, guildId, cfg);
                         await btnInteraction.followUp({
@@ -212,7 +277,7 @@ export default {
                             ],
                             flags: MessageFlags.Ephemeral,
                         });
-                    } else {
+                    } else if (btnInteraction.customId === `level_cfg_toggle_system_${guildId}`) {
                         const wasEnabled = cfg.enabled !== false;
                         cfg.enabled = !wasEnabled;
                         await saveLevelingConfig(client, guildId, cfg);
@@ -221,6 +286,34 @@ export default {
                                 successEmbed(
                                     '✅ System Updated',
                                     `The leveling system is now **${cfg.enabled ? 'enabled' : 'disabled'}**.${!cfg.enabled ? '\nUsers will not earn XP until the system is re-enabled.' : ''}`,
+                                ),
+                            ],
+                            flags: MessageFlags.Ephemeral,
+                        });
+                    } else if (btnInteraction.customId === `level_cfg_toggle_reaction_${guildId}`) {
+                        const current = cfg.reactionXp?.enabled !== false && cfg.sources?.reaction !== false;
+                        cfg.reactionXp = { ...(cfg.reactionXp || {}), enabled: !current };
+                        cfg.sources = { ...(cfg.sources || {}), reaction: !current };
+                        await saveLevelingConfig(client, guildId, cfg);
+                        await btnInteraction.followUp({
+                            embeds: [
+                                successEmbed(
+                                    '✅ Reaction XP Updated',
+                                    `Reaction XP is now **${!current ? 'enabled' : 'disabled'}**.`,
+                                ),
+                            ],
+                            flags: MessageFlags.Ephemeral,
+                        });
+                    } else if (btnInteraction.customId === `level_cfg_toggle_voice_${guildId}`) {
+                        const current = cfg.voiceXp?.enabled !== false && cfg.sources?.voice !== false;
+                        cfg.voiceXp = { ...(cfg.voiceXp || {}), enabled: !current };
+                        cfg.sources = { ...(cfg.sources || {}), voice: !current };
+                        await saveLevelingConfig(client, guildId, cfg);
+                        await btnInteraction.followUp({
+                            embeds: [
+                                successEmbed(
+                                    '✅ Voice XP Updated',
+                                    `Voice XP is now **${!current ? 'enabled' : 'disabled'}**.`,
                                 ),
                             ],
                             flags: MessageFlags.Ephemeral,
@@ -242,62 +335,108 @@ export default {
     },
 };
 
-async function handleRoleRewardAdd(selectInteraction, rootInteraction, cfg, guildId, client) {
+async function handleCurveConfig(selectInteraction, rootInteraction, cfg, guildId, client) {
+    const current = normalizeCurveConfig(cfg.curveConfig || {});
+
     const modal = new ModalBuilder()
-        .setCustomId(`level_cfg_role_reward_add_${guildId}`)
-        .setTitle('🏆 Add Role Reward');
+        .setCustomId(`level_cfg_curve_${guildId}`)
+        .setTitle('📈 Progression Curve Config');
 
-    const roleSelect = new RoleSelectMenuBuilder()
-        .setCustomId('reward_role')
-        .setPlaceholder('Select a role to award...')
-        .setMinValues(1)
-        .setMaxValues(1)
-        .setRequired(true);
-
-    const roleLabel = new LabelBuilder()
-        .setLabel('Role to Award')
-        .setDescription('This role will be given when the user reaches the level')
-        .setRoleSelectMenuComponent(roleSelect);
-
-    const levelInput = new TextInputBuilder()
-        .setCustomId('reward_level')
-        .setLabel('Level required (1–500)')
+    const curveInput = new TextInputBuilder()
+        .setCustomId('curve_type')
+        .setLabel('Curve (linear, exponential, flat)')
         .setStyle(TextInputStyle.Short)
-        .setPlaceholder('10')
-        .setMaxLength(3)
-        .setMinLength(1)
+        .setValue(current.curve)
         .setRequired(true);
 
-    modal.addLabelComponents(roleLabel);
-    modal.addComponents(new ActionRowBuilder().addComponents(levelInput));
+    const baseXpInput = new TextInputBuilder()
+        .setCustomId('base_xp')
+        .setLabel('Base XP (min 10)')
+        .setStyle(TextInputStyle.Short)
+        .setValue(String(current.baseXp))
+        .setRequired(true);
+
+    const multiplierInput = new TextInputBuilder()
+        .setCustomId('multiplier')
+        .setLabel('Multiplier (e.g. 1.2 or 1.5)')
+        .setStyle(TextInputStyle.Short)
+        .setValue(String(current.multiplier))
+        .setRequired(true);
+
+    const linearStepInput = new TextInputBuilder()
+        .setCustomId('linear_step')
+        .setLabel('Linear step XP (min 10)')
+        .setStyle(TextInputStyle.Short)
+        .setValue(String(current.linearStep))
+        .setRequired(true);
+
+    const maxLevelInput = new TextInputBuilder()
+        .setCustomId('max_level')
+        .setLabel('Max level (0 or blank for unlimited)')
+        .setStyle(TextInputStyle.Short)
+        .setValue(current.maxLevel ? String(current.maxLevel) : '0')
+        .setRequired(false);
+
+    modal.addComponents(
+        new ActionRowBuilder().addComponents(curveInput),
+        new ActionRowBuilder().addComponents(baseXpInput),
+        new ActionRowBuilder().addComponents(multiplierInput),
+        new ActionRowBuilder().addComponents(linearStepInput),
+        new ActionRowBuilder().addComponents(maxLevelInput),
+    );
 
     await selectInteraction.showModal(modal);
 
     const submitted = await selectInteraction
         .awaitModalSubmit({
-            filter: i => i.customId === `level_cfg_role_reward_add_${guildId}` && i.user.id === selectInteraction.user.id,
+            filter: i => i.customId === `level_cfg_curve_${guildId}` && i.user.id === selectInteraction.user.id,
             time: 120_000,
         })
         .catch(() => null);
 
     if (!submitted) return;
 
-    const rawLevel = submitted.fields.getTextInputValue('reward_level').trim();
-    const level = parseInt(rawLevel, 10);
+    const rawCurve = submitted.fields.getTextInputValue('curve_type').trim().toLowerCase();
+    if (!Object.values(XP_CURVES).includes(rawCurve)) {
+        await replyUserError(submitted, {
+            type: ErrorTypes.VALIDATION,
+            message: 'Curve must be **linear**, **exponential**, or **flat**.',
+        });
+        return;
+    }
 
-    if (isNaN(level) || level < 1 || level > 500) {
-        await replyUserError(submitted, { type: ErrorTypes.VALIDATION, message: 'Level must be a whole number between **1** and **500**.' });
+    const baseXp = Number(submitted.fields.getTextInputValue('base_xp').trim());
+    const multiplier = Number(submitted.fields.getTextInputValue('multiplier').trim());
+    const linearStep = Number(submitted.fields.getTextInputValue('linear_step').trim());
+    const rawMaxLevel = Number(submitted.fields.getTextInputValue('max_level').trim() || '0');
+
+    if (!Number.isFinite(baseXp) || baseXp < 10 || !Number.isFinite(multiplier) || multiplier < 0.1 || !Number.isFinite(linearStep) || linearStep < 10) {
+        await replyUserError(submitted, {            type: ErrorTypes.VALIDATION,
+            message: 'Level must be a whole number between **1** and **1000**.',
+        });
         return;
     }
 
     const roleId = submitted.fields.getField('reward_role').values[0];
+    const stackable = submitted.fields.getTextInputValue('stackable').trim().toLowerCase() !== 'false';
+    const removePrevious = submitted.fields.getTextInputValue('remove_previous').trim().toLowerCase() === 'true';
 
+    const existingRules = normalizeRoleRewardRules(cfg.roleRewardRules, cfg.roleRewards);
+    const filtered = existingRules.filter((r) => !(r.level === level && r.roleId === roleId));
+    filtered.push({ level, roleId, stackable, removePrevious });
+
+    cfg.roleRewardRules = normalizeRoleRewardRules(filtered, cfg.roleRewards);
     cfg.roleRewards = cfg.roleRewards ?? {};
     cfg.roleRewards[level] = roleId;
     await saveLevelingConfig(client, guildId, cfg);
 
     await submitted.reply({
-        embeds: [successEmbed('Role Reward Added', `<@&${roleId}> will now be awarded at level **${level}**.`)],
+        embeds: [
+            successEmbed(
+                'Role Reward Rule Added',
+                `<@&${roleId}> will be awarded at level **${level}** (${stackable ? 'stackable' : 'non-stackable'}${removePrevious ? ', removes previous roles' : ''}).`,
+            ),
+        ],
         flags: MessageFlags.Ephemeral,
     });
 
@@ -305,10 +444,9 @@ async function handleRoleRewardAdd(selectInteraction, rootInteraction, cfg, guil
 }
 
 async function handleRoleRewardRemove(selectInteraction, rootInteraction, cfg, guildId, client) {
-    const rewards = cfg.roleRewards ?? {};
-    const entries = Object.entries(rewards).sort(([a], [b]) => Number(a) - Number(b));
+    const rules = normalizeRoleRewardRules(cfg.roleRewardRules, cfg.roleRewards);
 
-    if (entries.length === 0) {
+    if (rules.length === 0) {
         await selectInteraction.deferUpdate();
         await replyUserError(selectInteraction, {
             type: ErrorTypes.USER_INPUT,
@@ -325,15 +463,15 @@ async function handleRoleRewardRemove(selectInteraction, rootInteraction, cfg, g
         .setCustomId('current_rewards')
         .setLabel('Current rewards (read-only)')
         .setStyle(TextInputStyle.Paragraph)
-        .setValue(entries.map(([lvl, roleId]) => `Level ${lvl}: <@&${roleId}>`).join('\n'))
+        .setValue(rules.map((r) => `Level ${r.level}: <@&${r.roleId}>`).join('\n'))
         .setRequired(false);
 
     const levelInput = new TextInputBuilder()
         .setCustomId('remove_level')
-        .setLabel('Level to remove reward from')
+        .setLabel('Level to remove reward(s) from')
         .setStyle(TextInputStyle.Short)
-        .setValue(entries[0][0])
-        .setMaxLength(3)
+        .setValue(String(rules[0].level))
+        .setMaxLength(4)
         .setMinLength(1)
         .setRequired(true);
 
@@ -356,16 +494,20 @@ async function handleRoleRewardRemove(selectInteraction, rootInteraction, cfg, g
     const rawLevel = submitted.fields.getTextInputValue('remove_level').trim();
     const level = parseInt(rawLevel, 10);
 
-    if (isNaN(level) || !cfg.roleRewards?.[level]) {
+    const remaining = rules.filter((r) => r.level !== level);
+    if (isNaN(level) || remaining.length === rules.length) {
         await replyUserError(submitted, { type: ErrorTypes.USER_INPUT, message: `No role reward is configured for level **${rawLevel}**.` });
         return;
     }
 
-    delete cfg.roleRewards[level];
+    cfg.roleRewardRules = remaining;
+    if (cfg.roleRewards && cfg.roleRewards[level]) {
+        delete cfg.roleRewards[level];
+    }
     await saveLevelingConfig(client, guildId, cfg);
 
     await submitted.reply({
-        embeds: [successEmbed('Role Reward Removed', `The role reward for level **${level}** has been removed.`)],
+        embeds: [successEmbed('Role Reward Removed', `Role reward rule(s) for level **${level}** have been removed.`)],
         flags: MessageFlags.Ephemeral,
     });
 
@@ -375,7 +517,7 @@ async function handleRoleRewardRemove(selectInteraction, rootInteraction, cfg, g
 async function handleChannel(selectInteraction, rootInteraction, cfg, guildId, client) {
     const modal = new ModalBuilder()
         .setCustomId(`level_cfg_channel_modal_${guildId}`)
-        .setTitle('\ud83d\udce2 Change Level-up Channel');
+        .setTitle('📢 Change Level-up Channel');
 
     const channelSelect = new ChannelSelectMenuBuilder()
         .setCustomId('levelup_channel')
@@ -415,7 +557,7 @@ async function handleChannel(selectInteraction, rootInteraction, cfg, guildId, c
     await saveLevelingConfig(client, guildId, cfg);
 
     await submitted.reply({
-        embeds: [successEmbed('\u2705 Channel Updated', `Level-up notifications will now be sent in ${channel ??`<#${channelId}>`}.`)],
+        embeds: [successEmbed('✅ Channel Updated', `Level-up notifications will now be sent in ${channel ?? `<#${channelId}>`}.`)],
         flags: MessageFlags.Ephemeral,
     });
 
@@ -425,7 +567,7 @@ async function handleChannel(selectInteraction, rootInteraction, cfg, guildId, c
 async function handleIgnoreChannels(selectInteraction, rootInteraction, cfg, guildId, client) {
     const modal = new ModalBuilder()
         .setCustomId(`level_cfg_ignore_channels_${guildId}`)
-        .setTitle('\ud83d\udeab Ignored Channels');
+        .setTitle('🚫 Ignored Channels');
 
     const channelSelect = new ChannelSelectMenuBuilder()
         .setCustomId('ignore_channel')
@@ -468,11 +610,11 @@ async function handleIgnoreChannels(selectInteraction, rootInteraction, cfg, gui
     await saveLevelingConfig(client, guildId, cfg);
 
     const list = cfg.ignoredChannels.length > 0
-        ? cfg.ignoredChannels.map(id => `<#${id}>`).join(',')
+        ? cfg.ignoredChannels.map(id => `<#${id}>`).join(', ')
         : '`None`';
 
     await submitted.reply({
-        embeds: [successEmbed('\u2705 Ignored Channels Updated', `XP will not be awarded in: ${list}`)],
+        embeds: [successEmbed('✅ Ignored Channels Updated', `XP will not be awarded in: ${list}`)],
         flags: MessageFlags.Ephemeral,
     });
 
@@ -482,7 +624,7 @@ async function handleIgnoreChannels(selectInteraction, rootInteraction, cfg, gui
 async function handleIgnoreRoles(selectInteraction, rootInteraction, cfg, guildId, client) {
     const modal = new ModalBuilder()
         .setCustomId(`level_cfg_ignore_roles_${guildId}`)
-        .setTitle('\ud83d\udeab Ignored Roles');
+        .setTitle('🚫 Ignored Roles');
 
     const roleSelect = new RoleSelectMenuBuilder()
         .setCustomId('ignore_role')
@@ -524,11 +666,11 @@ async function handleIgnoreRoles(selectInteraction, rootInteraction, cfg, guildI
     await saveLevelingConfig(client, guildId, cfg);
 
     const list = cfg.ignoredRoles.length > 0
-        ? cfg.ignoredRoles.map(id => `<@&${id}>`).join(',')
+        ? cfg.ignoredRoles.map(id => `<@&${id}>`).join(', ')
         : '`None`';
 
     await submitted.reply({
-        embeds: [successEmbed('\u2705 Ignored Roles Updated', `These roles will not earn XP: ${list}`)],
+        embeds: [successEmbed('✅ Ignored Roles Updated', `These roles will not earn XP: ${list}`)],
         flags: MessageFlags.Ephemeral,
     });
 
@@ -719,3 +861,5 @@ async function handleXpCooldown(selectInteraction, rootInteraction, cfg, guildId
 
     await refreshDashboard(rootInteraction, cfg, guildId);
 }
+
+         
