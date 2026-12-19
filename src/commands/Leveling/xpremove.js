@@ -10,6 +10,7 @@ import {
   getXpForLevel,
   getXpToNextLevel,
 } from '../../services/leveling/leveling.js';
+import { syncMemberLevelRoleRewards } from '../../services/leveling/xpSystem.js';
 import { Mutex } from '../../utils/mutex.js';
 
 export default {
@@ -29,6 +30,12 @@ export default {
         .setMinValue(1)
         .setMaxValue(10000000)
         .setRequired(true)
+    )
+    .addBooleanOption(option =>
+      option
+        .setName('highest_only')
+        .setDescription('Keep only the highest earned level reward role when syncing')
+        .setRequired(false)
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .setDMPermission(false),
@@ -52,6 +59,7 @@ export default {
 
     const targetUser = interaction.options.getUser('user', true);
     const amount = interaction.options.getInteger('amount', true);
+    const highestOnly = interaction.options.getBoolean('highest_only') ?? false;
 
     if (targetUser.bot) {
       throw new TitanBotError(
@@ -71,6 +79,7 @@ export default {
     }
 
     const lockKey = `leveling:${interaction.guildId}:${targetUser.id}`;
+    const curveConfig = levelingConfig.curveConfig || null;
     const summary = await Mutex.runExclusive(lockKey, async () => {
       const levelData = await getUserLevelData(client, interaction.guildId, targetUser.id);
       const oldLevel = levelData.level;
@@ -85,7 +94,7 @@ export default {
         } else if (levelData.level > 0) {
           remainingToRemove -= levelData.xp;
           levelData.level -= 1;
-          levelData.xp = getXpForLevel(levelData.level);
+          levelData.xp = getXpForLevel(levelData.level, curveConfig);
         } else {
           levelData.xp = 0;
           remainingToRemove = 0;
@@ -99,9 +108,17 @@ export default {
         level: levelData.level,
         xp: levelData.xp,
         totalXp: levelData.totalXp,
-        xpNeeded: getXpToNextLevel(levelData.level),
+        xpNeeded: getXpToNextLevel(levelData.level, curveConfig),
       };
     });
+
+    const roleSyncResult = await syncMemberLevelRoleRewards(
+      interaction.guild,
+      member,
+      summary.level,
+      levelingConfig,
+      highestOnly
+    );
 
     const embed = new EmbedBuilder()
       .setColor('#E67E22')
@@ -112,6 +129,14 @@ export default {
         { name: 'Current XP', value: `${summary.xp.toLocaleString()} / ${summary.xpNeeded.toLocaleString()}`, inline: true },
         { name: 'Total XP', value: summary.totalXp.toLocaleString(), inline: true }
       );
+
+    if (roleSyncResult?.failures?.length) {
+      embed.addFields({
+        name: 'Role Sync Warnings',
+        value: roleSyncResult.failures.slice(0, 5).map((f) => `• ${f}`).join('\n'),
+        inline: false,
+      });
+    }
 
     await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
   },
