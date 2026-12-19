@@ -3,7 +3,7 @@
 import { SlashCommandBuilder, EmbedBuilder, PermissionFlagsBits, MessageFlags } from 'discord.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
-import { addXp } from '../../services/leveling/xpSystem.js';
+import { addXp, syncMemberLevelRoleRewards } from '../../services/leveling/xpSystem.js';
 import { getLevelingConfig } from '../../services/leveling/leveling.js';
 
 export default {
@@ -23,6 +23,12 @@ export default {
         .setMinValue(1)
         .setMaxValue(10000000)
         .setRequired(true)
+    )
+    .addBooleanOption(option =>
+      option
+        .setName('highest_only')
+        .setDescription('Keep only the highest earned level reward role when syncing')
+        .setRequired(false)
     )
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
     .setDMPermission(false),
@@ -46,6 +52,7 @@ export default {
 
     const targetUser = interaction.options.getUser('user', true);
     const amount = interaction.options.getInteger('amount', true);
+    const highestOnly = interaction.options.getBoolean('highest_only') ?? false;
 
     if (targetUser.bot) {
       throw new TitanBotError(
@@ -64,7 +71,11 @@ export default {
       );
     }
 
-    const result = await addXp(client, interaction.guild, member, amount);
+    const result = await addXp(client, interaction.guild, member, amount, {
+      source: 'admin',
+      skipPipeline: true,
+      highestOnly,
+    });
 
     if (!result) {
       throw new TitanBotError(
@@ -73,6 +84,14 @@ export default {
         'Failed to add XP. Please try again.'
       );
     }
+
+    const roleSyncResult = await syncMemberLevelRoleRewards(
+      interaction.guild,
+      member,
+      result.level,
+      levelingConfig,
+      highestOnly
+    );
 
     const embed = new EmbedBuilder()
       .setColor('#2ECC71')
@@ -83,6 +102,14 @@ export default {
         { name: 'Current XP', value: `${result.xp.toLocaleString()} / ${result.xpNeeded.toLocaleString()}`, inline: true },
         { name: 'Total XP', value: result.totalXp.toLocaleString(), inline: true }
       );
+
+    if (roleSyncResult?.failures?.length) {
+      embed.addFields({
+        name: 'Role Sync Warnings',
+        value: roleSyncResult.failures.slice(0, 5).map((f) => `• ${f}`).join('\n'),
+        inline: false,
+      });
+    }
 
     await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
   },
