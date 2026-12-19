@@ -8,6 +8,7 @@ import {
   getUserLevelData,
   saveUserLevelData,
   getXpForLevel,
+  getXpToNextLevel,
 } from '../../services/leveling/leveling.js';
 import { Mutex } from '../../utils/mutex.js';
 
@@ -98,7 +99,7 @@ export default {
         level: levelData.level,
         xp: levelData.xp,
         totalXp: levelData.totalXp,
-        xpNeeded: getXpForLevel(levelData.level + 1),
+        xpNeeded: getXpToNextLevel(levelData.level),
       };
     });
 
