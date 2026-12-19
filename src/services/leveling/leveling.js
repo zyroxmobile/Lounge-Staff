@@ -4,7 +4,7 @@ import { EmbedBuilder } from 'discord.js';
 import { logger } from '../../utils/logger.js';
 import { getGuildConfig, setGuildConfig } from '../config/guildConfig.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
-import { getUserLevelKey } from '../../utils/database/keys.js';
+import { getUserLevelKey, getUserLevelPrefix } from '../../utils/database/keys.js';
 import { botConfig } from '../../config/bot.js';
 
 const BASE_XP = 100;
@@ -56,6 +56,85 @@ export function calculateTotalXp(level, currentXp = 0) {
   return total;
 }
 
+/**
+ * XP the member needs to earn at their CURRENT level to reach the next one.
+ * This mirrors the loop in xpSystem.addXp (it spends getXpForLevel(level) per level-up),
+ * so progress bars always match when a level-up really happens.
+ */
+export function getXpToNextLevel(level) {
+  const lvl = Math.max(0, Math.min(Math.floor(Number(level) || 0), MAX_LEVEL));
+  return Math.max(1, getXpForLevel(lvl));
+}
+
+// Lets the leaderboard cache stay in sync with every save/delete without a circular import.
+const levelDataListeners = new Set();
+
+export function onLevelDataChanged(listener) {
+  levelDataListeners.add(listener);
+  return () => levelDataListeners.delete(listener);
+}
+
+function notifyLevelDataChanged(guildId, userId, data) {
+  for (const listener of levelDataListeners) {
+    try {
+      listener(String(guildId), String(userId), data);
+    } catch (error) {
+      logger.debug('Level data listener failed:', error?.message || error);
+    }
+  }
+}
+
+function unwrapStored(data) {
+  if (data && typeof data === 'object' && data.ok !== undefined && data.value !== undefined) {
+    return unwrapStored(data.value);
+  }
+  return data;
+}
+
+/**
+ * Reads EVERY member's level record for a guild straight from the database.
+ * Fast (parallel reads, no Discord member fetch) and not capped, so every page / rank is available.
+ */
+export async function getAllLevelRows(client, guildId) {
+  if (!guildId) return [];
+  const prefix = getUserLevelPrefix(String(guildId));
+
+  let keys = await client.db.list(prefix);
+  if (!Array.isArray(keys)) {
+    keys = keys && typeof keys === 'object' ? Object.keys(keys) : [];
+  }
+  keys = keys.filter((k) => typeof k === 'string' && k.startsWith(prefix));
+
+  const rows = [];
+  const CHUNK = 25;
+  for (let i = 0; i < keys.length; i += CHUNK) {
+    const chunk = keys.slice(i, i + CHUNK);
+    const results = await Promise.all(
+      chunk.map(async (key) => {
+        try {
+          const raw = unwrapStored(await client.db.get(key));
+          if (!raw || typeof raw !== 'object') return null;
+          return {
+            userId: key.slice(prefix.length),
+            level: Math.max(0, Math.min(Number(raw.level) || 0, MAX_LEVEL)),
+            xp: Math.max(0, Number(raw.xp) || 0),
+            totalXp: Math.max(0, Number(raw.totalXp) || 0),
+            weeklyXp: Math.max(0, Number(raw.weeklyXp) || 0),
+            monthlyXp: Math.max(0, Number(raw.monthlyXp) || 0),
+            lastMessage: Number(raw.lastMessage) || 0,
+            rank: 0,
+          };
+        } catch (error) {
+          logger.debug(`Skipping unreadable level record ${key}: ${error?.message || error}`);
+          return null;
+        }
+      })
+    );
+    for (const row of results) if (row) rows.push(row);
+  }
+  return rows;
+}
+
 export async function getGuildLevelEntries(client, guildId) {
   if (!guildId || typeof guildId !== 'string') {
     throw new TitanBotError(
@@ -65,37 +144,11 @@ export async function getGuildLevelEntries(client, guildId) {
     );
   }
 
-  const guild = client.guilds.cache.get(guildId);
-  if (!guild) {
-    logger.warn(`Guild ${guildId} not found in cache`);
-    return [];
-  }
-
-  const members = await guild.members.fetch().catch(error => {
-    logger.error(`Failed to fetch members for guild ${guildId}:`, error);
-    return new Map();
-  });
-
-  const entries = [];
-
-  for (const [userId, member] of members) {
-    if (member.user.bot) continue;
-
-    const data = await getUserLevelData(client, guildId, userId);
-    if (
-      data &&
-      (data.totalXp > 0 || data.level > 0 || data.weeklyXp > 0 || data.monthlyXp > 0)
-    ) {
-      entries.push({
-        userId,
-        username: member.user.username,
-        discriminator: member.user.discriminator,
-        ...data
-      });
-    }
-  }
-
-  return entries;
+  // Straight from the database: no Discord member fetch and no one-by-one reads (that was the slow part).
+  const rows = await getAllLevelRows(client, guildId);
+  return rows.filter(
+    (data) => data.totalXp > 0 || data.level > 0 || data.weeklyXp > 0 || data.monthlyXp > 0
+  );
 }
 
 export async function getLeaderboard(client, guildId, limit = 10) {
@@ -277,6 +330,7 @@ export async function saveUserLevelData(client, guildId, userId, data) {
 
     const key = getUserLevelKey(guildId, userId);
     await client.db.set(key, sanitizedData);
+    notifyLevelDataChanged(guildId, userId, sanitizedData);
   } catch (error) {
     logger.error(`Error saving user level data for ${userId}:`, error);
     if (error instanceof TitanBotError) throw error;
@@ -481,6 +535,7 @@ export async function deleteUserLevelData(client, guildId, userId) {
 
     const key = getUserLevelKey(guildId, userId);
     await client.db.delete(key);
+    notifyLevelDataChanged(guildId, userId, null);
 
     logger.debug(`Deleted level data for user ${userId} in guild ${guildId}`);
   } catch (error) {
