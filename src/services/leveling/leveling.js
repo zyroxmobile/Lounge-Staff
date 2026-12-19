@@ -6,6 +6,7 @@ import { getGuildConfig, setGuildConfig } from '../config/guildConfig.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
 import { getUserLevelKey, getUserLevelPrefix } from '../../utils/database/keys.js';
 import { botConfig } from '../../config/bot.js';
+import { Mutex } from '../../utils/mutex.js';
 
 const BASE_XP = 100;
 const MAX_LEVEL = 1000;
@@ -178,21 +179,60 @@ export async function getLeaderboard(client, guildId, limit = 10) {
 
 export async function resetPeriodXp(client, guildId, period = 'weekly') {
   const field = period === 'monthly' ? 'monthlyXp' : 'weeklyXp';
-  const entries = await getGuildLevelEntries(client, guildId);
+  const entries = (await getGuildLevelEntries(client, guildId)).filter(
+    (entry) => (Number(entry[field]) || 0) > 0
+  );
   let updatedCount = 0;
 
-  for (const entry of entries) {
-    if ((Number(entry[field]) || 0) > 0) {
-      await saveUserLevelData(client, guildId, entry.userId, {
-        ...entry,
-        [field]: 0,
-      });
-      updatedCount++;
-    }
+  // Small batches, and each member is re-read under the same lock addXp uses, so a message that
+  // lands exactly during the reset can neither be lost nor have its XP overwritten.
+  const BATCH = 10;
+  for (let i = 0; i < entries.length; i += BATCH) {
+    const results = await Promise.all(
+      entries.slice(i, i + BATCH).map((entry) =>
+        Mutex.runExclusive(`leveling:${guildId}:${entry.userId}`, async () => {
+          const fresh = await getUserLevelData(client, guildId, entry.userId);
+          if ((Number(fresh[field]) || 0) <= 0) return 0;
+          fresh[field] = 0;
+          await saveUserLevelData(client, guildId, entry.userId, fresh);
+          return 1;
+        }).catch((err) => {
+          logger.warn(`Could not reset ${field} for ${entry.userId} in guild ${guildId}:`, err?.message || err);
+          return 0;
+        })
+      )
+    );
+    updatedCount += results.reduce((a, b) => a + b, 0);
   }
 
   logger.info(`Reset ${field} for ${updatedCount} member(s) in guild ${guildId}`);
   return updatedCount;
+}
+
+// ---------------------------------------------------------------------------
+// Remembers which weekly / monthly resets already happened, so a restart or an outage
+// can neither skip a reset nor repeat one. Stored under a `temp:` key because that key family
+// is persisted to the database as-is (leveling:* keys only accept user records and config).
+// State shape: { weekly: ISO time of last reset, monthly: ..., weeklyHighlight: ..., monthlyHighlight: ... }
+// ---------------------------------------------------------------------------
+const periodResetStateKey = (guildId) => `temp:leveling-period-resets:${guildId}`;
+
+export async function getPeriodResetState(client, guildId) {
+  try {
+    const value = await client.db.get(periodResetStateKey(guildId));
+    return value && typeof value === 'object' ? value : {};
+  } catch (error) {
+    logger.warn(`Could not read period reset state for guild ${guildId}:`, error?.message || error);
+    return {};
+  }
+}
+
+export async function setPeriodResetState(client, guildId, state) {
+  try {
+    await client.db.set(periodResetStateKey(guildId), state);
+  } catch (error) {
+    logger.warn(`Could not save period reset state for guild ${guildId}:`, error?.message || error);
+  }
 }
 
 export function createLeaderboardEmbed(leaderboard, guild) {
