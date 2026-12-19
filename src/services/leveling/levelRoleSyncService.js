@@ -1,110 +1,162 @@
+import { PermissionFlagsBits } from 'discord.js';
 import { logger } from '../../utils/logger.js';
-import { getLevelingConfig, getUserLevelData, saveLevelingConfig } from './leveling.js';
 
-import { getUserLevelPrefix } from '../../utils/database/keys.js';
+/**
+ * Normalizes guild reward rules into a list of:
+ * { level, roleId, stackable, removeLower, label }
+ */
+export function normalizeRewardRules(config = {}) {
+  const rules = [];
 
-async function listLevelUserIds(client, guildId) {
-    if (!client.db?.list) return [];
-
-    const prefixes = [getUserLevelPrefix(guildId), `${guildId}:leveling:users:`];
-    const userIds = new Set();
-
-    for (const prefix of prefixes) {
-        let keys = await client.db.list(prefix).catch(() => []);
-        if (!Array.isArray(keys)) {
-            keys = typeof keys === 'object' && keys !== null ? Object.keys(keys) : [];
-        }
-
-        for (const key of keys) {
-            if (!key.startsWith(prefix)) continue;
-            const userId = key.slice(prefix.length);
-            if (/^\d{17,19}$/.test(userId)) userIds.add(userId);
-        }
+  if (Array.isArray(config.roleRewardRules)) {
+    for (const rule of config.roleRewardRules) {
+      if (!rule?.roleId) continue;
+      rules.push({
+        level: Math.max(1, Number(rule.level) || 1),
+        roleId: String(rule.roleId),
+        stackable: rule.stackable !== false,
+        removeLower: rule.removeLower === true,
+        label: rule.label || null,
+      });
     }
+  }
 
-    return [...userIds];
+  const legacyMap = config.roleRewards || config.levelRoles || {};
+  for (const [lvlKey, value] of Object.entries(legacyMap)) {
+    const level = Math.max(1, Number(lvlKey) || 1);
+    const roleIds = Array.isArray(value) ? value : [value];
+    for (const roleId of roleIds) {
+      if (!roleId) continue;
+      const idStr = String(roleId);
+      const exists = rules.some((r) => r.level === level && r.roleId === idStr);
+      if (!exists) {
+        rules.push({
+          level,
+          roleId: idStr,
+          stackable: config.stackRoleRewards !== false,
+          removeLower: config.removePreviousRoleRewards === true,
+          label: null,
+        });
+      }
+    }
+  }
+
+  return rules.sort((a, b) => a.level - b.level);
 }
 
-async function tryAwardRole(member, roleId, level) {
-    const role = member.guild.roles.cache.get(roleId) || (await member.guild.roles.fetch(roleId).catch(() => null));
-    if (!role || member.roles.cache.has(roleId)) return false;
+/**
+ * Syncs a member's progression roles for their current level.
+ * Returns { assigned, removed, skipped, failures }.
+ */
+export async function syncLevelRoleRewards({
+  guild,
+  member,
+  level,
+  config = {},
+  highestOnly = false,
+}) {
+  const result = {
+    assigned: [],
+    removed: [],
+    skipped: [],
+    failures: [],
+  };
 
-    await member.roles.add(role, `Level ${level} reward (startup sync)`);
-    return true;
-}
+  if (!guild || !member) {
+    result.failures.push({ reason: 'missing_guild_or_member' });
+    return result;
+  }
 
-export async function reconcileLevelRoles(client, guildId = null) {
-    const summary = {
-        scannedGuilds: 0,
-        prunedRewardEntries: 0,
-        rolesReAwarded: 0,
-        errors: 0,
-    };
+  const me = guild.members.me || (await guild.members.fetchMe().catch(() => null));
+  if (!me?.permissions?.has(PermissionFlagsBits.ManageRoles)) {
+    const err = { reason: 'missing_manage_roles_permission' };
+    result.failures.push(err);
+    logger.warn('[levelRoleSync] Missing ManageRoles permission', { guildId: guild.id });
+    return result;
+  }
 
-    const guilds = guildId
-        ? [client.guilds.cache.get(guildId)].filter(Boolean)
-        : [...client.guilds.cache.values()];
+  const currentLevel = Math.max(0, Number(level) || 0);
+  const rules = normalizeRewardRules(config);
+  const eligibleRules = rules.filter((r) => r.level <= currentLevel);
 
-    for (const guild of guilds) {
-        summary.scannedGuilds += 1;
+  if (eligibleRules.length === 0) {
+    return result;
+  }
 
-        try {
-            const cfg = await getLevelingConfig(client, guild.id);
-            if (cfg.enabled === false) continue;
+  const maxEligibleLevel = Math.max(...eligibleRules.map((r) => r.level));
+  const targetRules = highestOnly
+    ? eligibleRules.filter((r) => r.level === maxEligibleLevel)
+    : eligibleRules.filter((r) => r.stackable || r.level === maxEligibleLevel);
 
-            const rewards = { ...(cfg.roleRewards || {}) };
-            if (Object.keys(rewards).length === 0) continue;
+  const targetRoleIds = new Set(targetRules.map((r) => r.roleId));
+  const allManagedRoleIds = new Set(rules.map((r) => r.roleId));
 
-            let configChanged = false;
-
-            for (const [level, roleId] of Object.entries(rewards)) {
-                const role =
-                    guild.roles.cache.get(roleId) || (await guild.roles.fetch(roleId).catch(() => null));
-                if (!role) {
-                    delete rewards[level];
-                    configChanged = true;
-                    summary.prunedRewardEntries += 1;
-                    logger.warn(
-                        `Removed missing level ${level} reward role ${roleId} from config in guild ${guild.id}`,
-                    );
-                }
-            }
-
-            if (configChanged) {
-                cfg.roleRewards = rewards;
-                await saveLevelingConfig(client, guild.id, cfg);
-            }
-
-            if (Object.keys(rewards).length === 0) continue;
-
-            const userIds = await listLevelUserIds(client, guild.id);
-
-            for (const userId of userIds) {
-                const levelData = await getUserLevelData(client, guild.id, userId);
-                const member = await guild.members.fetch(userId).catch(() => null);
-                if (!member) continue;
-
-                for (const [levelStr, roleId] of Object.entries(rewards)) {
-                    const requiredLevel = Number(levelStr);
-                    if (!Number.isFinite(requiredLevel) || levelData.level < requiredLevel) continue;
-
-                    try {
-                        const awarded = await tryAwardRole(member, roleId, requiredLevel);
-                        if (awarded) summary.rolesReAwarded += 1;
-                    } catch (awardError) {
-                        summary.errors += 1;
-                        logger.warn(
-                            `Could not re-award level ${requiredLevel} role to ${userId} in guild ${guild.id}:`,
-                            awardError.message,
-                        );
-                    }
-                }
-            }
-        } catch (error) {
-            summary.errors += 1;
-            logger.warn(`Level role sync failed for guild ${guild.id}:`, error.message);
-        }
+  // Assign eligible roles
+  for (const rule of targetRules) {
+    if (member.roles.cache.has(rule.roleId)) {
+      result.skipped.push({ roleId: rule.roleId, level: rule.level, reason: 'already_has_role' });
+      continue;
     }
 
-    return summary;
+    const role = guild.roles.cache.get(rule.roleId) || (await guild.roles.fetch(rule.roleId).catch(() => null));
+    if (!role) {
+      result.failures.push({ roleId: rule.roleId, level: rule.level, reason: 'role_not_found' });
+      continue;
+    }
+
+    if (role.position >= me.roles.highest.position) {
+      result.failures.push({ roleId: rule.roleId, level: rule.level, reason: 'role_hierarchy_block' });
+      continue;
+    }
+
+    try {
+      await member.roles.add(role, `Lounge Staff level ${currentLevel} reward sync`);
+      result.assigned.push({ roleId: rule.roleId, level: rule.level });
+    } catch (error) {
+      result.failures.push({
+        roleId: rule.roleId,
+        level: rule.level,
+        reason: 'add_failed',
+        error: error?.message || String(error),
+      });
+    }
+  }
+
+  // Remove lower/non-stackable progression roles when requested or in highestOnly mode
+  const shouldPruneLower = highestOnly || eligibleRules.some((r) => r.removeLower);
+  if (shouldPruneLower) {
+    for (const roleId of allManagedRoleIds) {
+      if (targetRoleIds.has(roleId)) continue;
+      if (!member.roles.cache.has(roleId)) continue;
+
+      const role = guild.roles.cache.get(roleId) || (await guild.roles.fetch(roleId).catch(() => null));
+      if (!role) continue;
+
+      if (role.position >= me.roles.highest.position) {
+        result.failures.push({ roleId, reason: 'remove_hierarchy_block' });
+        continue;
+      }
+
+      try {
+        await member.roles.remove(role, `Lounge Staff level ${currentLevel} reward prune`);
+        result.removed.push({ roleId });
+      } catch (error) {
+        result.failures.push({
+          roleId,
+          reason: 'remove_failed',
+          error: error?.message || String(error),
+        });
+      }
+    }
+  }
+
+  if (result.failures.length > 0) {
+    logger.warn('[levelRoleSync] Completed with failures', {
+      guildId: guild.id,
+      userId: member.id,
+      failures: result.failures,
+    });
+  }
+
+  return result;
 }
