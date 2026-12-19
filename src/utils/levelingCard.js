@@ -1,4 +1,4 @@
-import { Jimp, JimpMime, loadFont } from 'jimp';
+import { Jimp, JimpMime, loadFont, measureText } from 'jimp';
 import { SANS_32_WHITE, SANS_16_WHITE } from 'jimp/fonts';
 import { AttachmentBuilder } from 'discord.js';
 import { logger } from './logger.js';
@@ -114,13 +114,38 @@ function drawProgressBar(card, x, y, w, h, pct, fillHex) {
   }
 }
 
-async function fetchAvatarJimp(user, size = 128, timeoutMs = 1500) {
+// Fonts are parsed once and reused (loading them on every card was part of the slowness).
+let fontsPromise = null;
+function getFonts() {
+  if (!fontsPromise) {
+    fontsPromise = Promise.all([loadFont(SANS_32_WHITE), loadFont(SANS_16_WHITE)])
+      .then(([title, body]) => ({ title, body }))
+      .catch((err) => {
+        fontsPromise = null; // allow a retry next time
+        throw err;
+      });
+  }
+  return fontsPromise;
+}
+
+// Processed (circular) avatars, keyed by URL. Discord avatar URLs contain the avatar hash,
+// so a changed avatar automatically gets a new key.
+const AVATAR_CACHE_MAX = 300;
+const avatarCache = new Map();
+
+async function fetchAvatarJimp(user, size = 128, timeoutMs = 3000) {
   try {
+    // Ask Discord for the smallest valid size that still looks sharp.
+    const requestSize = [32, 64, 128, 256, 512].find((s) => s >= size) || 256;
     const url =
       typeof user?.displayAvatarURL === 'function'
-        ? user.displayAvatarURL({ extension: 'png', size: 128, forceStatic: true })
+        ? user.displayAvatarURL({ extension: 'png', size: requestSize, forceStatic: true })
         : user?.avatarUrl || null;
     if (!url) return null;
+
+    const cacheKey = `${url}|${size}`;
+    const cached = avatarCache.get(cacheKey);
+    if (cached) return cached;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -129,24 +154,28 @@ async function fetchAvatarJimp(user, size = 128, timeoutMs = 1500) {
 
     const buf = Buffer.from(await res.arrayBuffer());
     const avatar = await Jimp.fromBuffer(buf);
-    return makeCircularImage(avatar, size);
+    const circle = makeCircularImage(avatar, size);
+
+    if (avatarCache.size >= AVATAR_CACHE_MAX) {
+      avatarCache.delete(avatarCache.keys().next().value);
+    }
+    avatarCache.set(cacheKey, circle);
+    return circle;
   } catch (err) {
     logger.debug(`Could not fetch avatar for ${user?.id}:`, err?.message || err);
     return null;
   }
 }
 
-export async function generateRankCardAttachment({
-  user,
-  displayName,
-  level,
-  xp,
-  xpNeeded,
-  totalXp,
-  rank,
-  prestige = 0,
-  messagesCount = null,
-}) {
+function centeredX(font, text, boxX, boxW) {
+  try {
+    return boxX + Math.max(4, Math.round((boxW - measureText(font, text)) / 2));
+  } catch {
+    return boxX + 20;
+  }
+}
+
+export async function generateRankCardAttachment({ user, displayName, level, xp, xpNeeded, totalXp, rank }) {
   try {
     const width = 820;
     const height = 240;
@@ -168,8 +197,7 @@ export async function generateRankCardAttachment({
       card.composite(avatar, avatarX, avatarY);
     }
 
-    const titleFont = await loadFont(SANS_32_WHITE);
-    const bodyFont = await loadFont(SANS_16_WHITE);
+    const { title: titleFont, body: bodyFont } = await getFonts();
 
     const safeName = getCleanDisplayName(displayName, user?.username).slice(0, 22);
     const safeUsername = toSafeAscii(user?.username, 'member');
@@ -182,19 +210,14 @@ export async function generateRankCardAttachment({
       font: bodyFont,
       x: 204,
       y: 110,
-      text: `Level ${level ?? 0}   |   XP: ${formatCompact(xp)} / ${formatCompact(safeNeeded)}   |   Total: ${formatCompact(totalXp)}`
+      text: `Level ${level ?? 0}  |  ${formatCompact(xp)} / ${formatCompact(safeNeeded)} XP  |  Total ${formatCompact(totalXp)}`
     });
 
     drawProgressBar(card, 204, 148, 410, 20, pct, THEME.accent);
+    card.print({ font: bodyFont, x: 204, y: 178, text: `Progress: ${pct}%` });
 
-    const metaParts = [`Progress: ${pct}%`];
-    if (Number(prestige) > 0) metaParts.push(`Prestige ${Number(prestige)}`);
-    if (typeof messagesCount === 'number' && Number.isFinite(messagesCount)) {
-      metaParts.push(`${formatCompact(messagesCount)} msgs`);
-    }
-    card.print({ font: bodyFont, x: 204, y: 178, text: metaParts.join('   |   ') });
-
-    const rankNum = Number(rank);
+    // The rank box is ALWAYS drawn.
+    const rankNum = Math.floor(Number(rank));
     const boxW = 136;
     const boxH = 92;
     const boxX = width - boxW - 32;
@@ -203,10 +226,9 @@ export async function generateRankCardAttachment({
       rankNum === 1 ? THEME.gold : rankNum === 2 ? THEME.silver : rankNum === 3 ? THEME.bronze : THEME.royal;
 
     drawPanelFrame(card, boxX, boxY, boxW, boxH, THEME.panelAlt, rankColor);
-    card.print({ font: bodyFont, x: boxX + 42, y: boxY + 12, text: 'RANK' });
-    const rankLabel = rankNum > 0 ? `#${rankNum}` : '#?';
-    const textOffset = rankLabel.length >= 4 ? 18 : 28;
-    card.print({ font: titleFont, x: boxX + textOffset, y: boxY + 38, text: rankLabel });
+    card.print({ font: bodyFont, x: centeredX(bodyFont, 'RANK', boxX, boxW), y: boxY + 12, text: 'RANK' });
+    const rankLabel = rankNum > 0 ? `#${rankNum.toLocaleString('en-US')}` : '#?';
+    card.print({ font: titleFont, x: centeredX(titleFont, rankLabel, boxX, boxW), y: boxY + 38, text: rankLabel });
 
     const buffer = await card.getBuffer(JimpMime.png);
     return new AttachmentBuilder(buffer, { name: 'rank-card.png' });
@@ -238,8 +260,7 @@ export async function generateLevelUpCardAttachment({ user, displayName, oldLeve
       card.composite(avatar, avatarX, avatarY);
     }
 
-    const titleFont = await loadFont(SANS_32_WHITE);
-    const bodyFont = await loadFont(SANS_16_WHITE);
+    const { title: titleFont, body: bodyFont } = await getFonts();
 
     const startLvl = typeof oldLevel === 'number' ? oldLevel : Math.max(0, (Number(newLevel) || 1) - 1);
     const endLvl = typeof newLevel === 'number' ? newLevel : 1;
@@ -270,7 +291,14 @@ export async function generateLevelUpCardAttachment({ user, displayName, oldLeve
   }
 }
 
-export async function generateLeaderboardCardAttachment({ guildName, subtitle = 'Top Members by XP', entries }) {
+/**
+ * entries: [{ rank, user, displayName, level, ... }]
+ * Each row's right-hand text / bar is either:
+ *   - explicit:  primary, secondary (two text lines) and barPct (0-100), or
+ *   - legacy:    xp + xpNeeded (what the weekly/monthly highlight posts use).
+ * `title` replaces the default "<guildName> - Leaderboard" heading; `fileName` names the PNG.
+ */
+export async function generateLeaderboardCardAttachment({ guildName, title, subtitle = 'Top Members by XP', entries, fileName = 'leaderboard.png' }) {
   try {
     const rows = Array.isArray(entries) ? entries.slice(0, 10) : [];
     const rowHeight = 68;
@@ -278,7 +306,7 @@ export async function generateLeaderboardCardAttachment({ guildName, subtitle = 
     const headerHeight = 86;
     const padding = 20;
     const width = 880;
-    const height = headerHeight + padding * 2 + rows.length * (rowHeight + rowGap);
+    const height = headerHeight + padding * 2 + Math.max(1, rows.length) * (rowHeight + rowGap);
 
     const card = new Jimp({ width, height, color: hexToRgbaInt(THEME.bg) });
     drawPanelFrame(card, 10, 10, width - 20, height - 20, THEME.panel, THEME.border);
@@ -286,12 +314,12 @@ export async function generateLeaderboardCardAttachment({ guildName, subtitle = 
     const topBar = new Jimp({ width: width - 20, height: 4, color: hexToRgbaInt(THEME.accent) });
     card.composite(topBar, 10, 10);
 
-    const titleFont = await loadFont(SANS_32_WHITE);
-    const bodyFont = await loadFont(SANS_16_WHITE);
+    const { title: titleFont, body: bodyFont } = await getFonts();
 
     const safeGuild = toSafeAscii(guildName, 'Lounge Server').slice(0, 32);
     const safeSub = toSafeAscii(subtitle, 'Top Members by XP').slice(0, 60);
-    card.print({ font: titleFont, x: 28, y: 24, text: `${safeGuild} - Leaderboard` });
+    const heading = title ? toSafeAscii(title, 'Leaderboard').slice(0, 40) : `${safeGuild} - Leaderboard`;
+    card.print({ font: titleFont, x: 28, y: 24, text: heading });
     card.print({ font: bodyFont, x: 28, y: 64, text: safeSub });
 
     const avatarSize = 44;
@@ -330,26 +358,31 @@ export async function generateLeaderboardCardAttachment({ guildName, subtitle = 
       card.print({ font: bodyFont, x: 144, y: y + 14, text: nameText });
       card.print({ font: bodyFont, x: 144, y: y + 38, text: handleText });
 
-      const needed = Math.max(1, Number(entry.xpNeeded) || 100);
-      const pct = Math.max(0, Math.min(100, Math.floor(((Number(entry.xp) || 0) / needed) * 100)));
-      drawProgressBar(card, 420, y + 25, 185, 16, pct, barFillColor);
+      let barPct;
+      let primaryText;
+      let secondaryText;
+      if (entry.secondary !== undefined) {
+        barPct = Number(entry.barPct) || 0;
+        primaryText = entry.primary ?? `LVL ${entry.level ?? 0}`;
+        secondaryText = entry.secondary;
+      } else {
+        const needed = Math.max(1, Number(entry.xpNeeded) || 100);
+        barPct = Math.max(0, Math.min(100, Math.floor(((Number(entry.xp) || 0) / needed) * 100)));
+        primaryText = `LVL ${entry.level ?? 0}`;
+        secondaryText = `${formatCompact(entry.xp)} / ${formatCompact(needed)} XP (${barPct}%)`;
+      }
+      drawProgressBar(card, 420, y + 25, 185, 16, barPct, barFillColor);
 
-      card.print({
-        font: bodyFont,
-        x: 622,
-        y: y + 14,
-        text: `LVL ${entry.level ?? 0}`
-      });
-      card.print({
-        font: bodyFont,
-        x: 622,
-        y: y + 38,
-        text: `${formatCompact(entry.xp)} / ${formatCompact(needed)} XP (${pct}%)`
-      });
+      card.print({ font: bodyFont, x: 622, y: y + 14, text: toSafeAscii(primaryText, '') });
+      card.print({ font: bodyFont, x: 622, y: y + 38, text: toSafeAscii(secondaryText, '') });
+    }
+
+    if (rows.length === 0) {
+      card.print({ font: bodyFont, x: 28, y: headerHeight + padding + 20, text: 'Nobody has earned XP in this period yet.' });
     }
 
     const buffer = await card.getBuffer(JimpMime.png);
-    return new AttachmentBuilder(buffer, { name: 'leaderboard.png' });
+    return new AttachmentBuilder(buffer, { name: fileName });
   } catch (err) {
     logger.warn('Leaderboard card generation failed, falling back to embed:', err.message);
     return null;
