@@ -9,6 +9,9 @@ import {
   saveUserLevelData,
   getGuildLevelEntries,
   resetPeriodXp,
+  getXpToNextLevel,
+  getPeriodResetState,
+  setPeriodResetState,
 } from './leveling.js';
 import { logEvent, EVENT_TYPES } from '../loggingService.js';
 import { formatLogLine } from '../../utils/logging/logEmbeds.js';
@@ -25,7 +28,8 @@ const TICK_INTERVAL_MS = 30 * 1000;
 const DEFAULT_LEADERBOARD_CHANNEL_ID = '1551963055888273408';
 
 let schedulerStarted = false;
-const completedScheduleKeys = new Set();
+const completedScheduleKeys = new Set(); // in-process guard against overlapping ticks
+const CATCH_UP_INTERVAL_MS = 60 * 60 * 1000;
 
 export function getNextWeeklyResetDate(now = new Date()) {
   // Weekly reset: Every Sunday at 00:00 UTC (= Sunday 06:00 AM Bangladesh Time, UTC+6)
@@ -41,6 +45,19 @@ export function getNextWeeklyResetDate(now = new Date()) {
     next.setUTCDate(next.getUTCDate() + 7);
   }
   return next;
+}
+
+export function getPreviousWeeklyResetDate(now = new Date()) {
+  // The most recent weekly reset at or before `now`.
+  const next = getNextWeeklyResetDate(now);
+  return new Date(next.getTime() - 7 * 24 * 60 * 60 * 1000);
+}
+
+export function getPreviousMonthlyResetDate(now = new Date()) {
+  // The most recent monthly reset at or before `now`.
+  const thisMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 6, 0, 0, 0));
+  if (thisMonth.getTime() <= now.getTime()) return thisMonth;
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1, 6, 0, 0, 0));
 }
 
 export function getNextMonthlyResetDate(now = new Date()) {
@@ -183,17 +200,21 @@ export async function sendPeriodTop10Highlight(client, guild, period = 'weekly')
 async function runScheduledPeriodCycle(client, period, resetTimestampMs) {
   const isMonthly = period === 'monthly';
   const label = isMonthly ? 'Monthly XP' : 'Weekly XP';
-  const highlightKey = `highlight:${period}:${resetTimestampMs}`;
-  const resetKey = `reset:${period}:${resetTimestampMs}`;
+  const resetIso = new Date(resetTimestampMs).toISOString();
 
-  if (!completedScheduleKeys.has(highlightKey)) {
-    completedScheduleKeys.add(highlightKey);
-    logger.info(`Sending pre-reset Top 10 ${label} highlight (5 mins before ${new Date(resetTimestampMs).toISOString()})`);
-    for (const [, guild] of client.guilds.cache) {
-      await sendPeriodTop10Highlight(client, guild, period).catch((err) => {
-        logger.error(`Error sending ${label} highlight for guild ${guild.id}:`, err);
-      });
-    }
+  // Only one cycle per reset may run in this process (the scheduler ticks every 30 seconds).
+  const cycleKey = `cycle:${period}:${resetTimestampMs}`;
+  if (completedScheduleKeys.has(cycleKey)) return;
+  completedScheduleKeys.add(cycleKey);
+
+  logger.info(`Starting ${label} reset cycle for ${resetIso}`);
+  for (const [, guild] of client.guilds.cache) {
+    const state = await getPeriodResetState(client, guild.id);
+    if (state[`${period}Highlight`] === resetIso || state[period] === resetIso) continue;
+    await sendPeriodTop10Highlight(client, guild, period).catch((err) => {
+      logger.error(`Error sending ${label} highlight for guild ${guild.id}:`, err);
+    });
+    await setPeriodResetState(client, guild.id, { ...state, [`${period}Highlight`]: resetIso });
   }
 
   const remainingMs = resetTimestampMs - Date.now();
@@ -201,13 +222,52 @@ async function runScheduledPeriodCycle(client, period, resetTimestampMs) {
     await new Promise((resolve) => setTimeout(resolve, remainingMs));
   }
 
-  if (!completedScheduleKeys.has(resetKey)) {
-    completedScheduleKeys.add(resetKey);
-    logger.info(`Executing scheduled ${label} reset at ${new Date().toISOString()}`);
-    for (const [, guild] of client.guilds.cache) {
-      await resetPeriodXp(client, guild.id, period).catch((err) => {
-        logger.error(`Error resetting ${label} for guild ${guild.id}:`, err);
-      });
+  logger.info(`Executing scheduled ${label} reset at ${new Date().toISOString()}`);
+  for (const [, guild] of client.guilds.cache) {
+    const state = await getPeriodResetState(client, guild.id);
+    if (state[period] === resetIso) continue; // already done (e.g. before a restart)
+    try {
+      await resetPeriodXp(client, guild.id, period);
+      await setPeriodResetState(client, guild.id, { ...state, [period]: resetIso });
+    } catch (err) {
+      logger.error(`Error resetting ${label} for guild ${guild.id}:`, err);
+    }
+  }
+}
+
+/**
+ * Restart-proof safety net. If the bot was offline (or restarting) when a weekly / monthly reset was
+ * due, the reset is performed now. The first time a server is seen there is no history, so the
+ * current period is simply recorded as the baseline and nothing is wiped.
+ */
+export async function catchUpMissedResets(client, now = new Date()) {
+  const boundaries = {
+    weekly: getPreviousWeeklyResetDate(now).toISOString(),
+    monthly: getPreviousMonthlyResetDate(now).toISOString(),
+  };
+
+  for (const [, guild] of client.guilds.cache) {
+    try {
+      const state = await getPeriodResetState(client, guild.id);
+      const next = { ...state };
+      let changed = false;
+
+      for (const period of ['weekly', 'monthly']) {
+        const due = boundaries[period];
+        if (!state[period]) {
+          next[period] = due; // first run for this server: remember the baseline only
+          changed = true;
+        } else if (state[period] < due) {
+          logger.info(`Catching up missed ${period} XP reset (due ${due}) for guild ${guild.id}`);
+          await resetPeriodXp(client, guild.id, period);
+          next[period] = due;
+          changed = true;
+        }
+      }
+
+      if (changed) await setPeriodResetState(client, guild.id, next);
+    } catch (err) {
+      logger.error(`Error catching up XP resets for guild ${guild.id}:`, err);
     }
   }
 }
@@ -236,9 +296,17 @@ export function startXpResetScheduler(client) {
     }
   };
 
+  // Catch up on anything missed while the bot was offline, then keep checking hourly
+  // (covers long outages and a bot that stayed up across a boundary but missed the window).
+  catchUpMissedResets(client).catch((err) => logger.error('Error catching up XP resets:', err));
+  setInterval(
+    () => catchUpMissedResets(client).catch((err) => logger.error('Error catching up XP resets:', err)),
+    CATCH_UP_INTERVAL_MS
+  );
+
   checkSchedules();
   setInterval(checkSchedules, TICK_INTERVAL_MS);
-  logger.info('XP weekly & monthly reset scheduler initialized.');
+  logger.info('XP weekly & monthly reset scheduler initialized (restart-proof).');
 }
 
 export const addXp = wrapServiceBoundary(async function addXp(client, guild, member, xpToAdd) {
@@ -314,7 +382,7 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
       totalXp: levelData.totalXp,
       weeklyXp: levelData.weeklyXp,
       monthlyXp: levelData.monthlyXp,
-      xpNeeded: getXpForLevel(levelData.level + 1),
+      xpNeeded: getXpToNextLevel(levelData.level),
       leveledUp: didLevelUp,
     };
   });
@@ -387,7 +455,7 @@ async function sendLevelUpAnnouncement(guild, member, levelData, config, oldLeve
       return;
     }
 
-    const nextXp = getXpForLevel(levelData.level + 1);
+    const nextXp = getXpToNextLevel(levelData.level);
     const message = (config.levelUpMessage || '{user} leveled up from **{oldLevel}** ➔ **{level}**!')
       .replace(/{user}/g, member.toString())
       .replace(/{oldLevel}/g, oldLevel)
