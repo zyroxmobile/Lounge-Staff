@@ -5,6 +5,7 @@ import { reconcileTicketPanels, reconcileVerificationPanels, reconcileReactionRo
 import { reconcileLevelRoles } from "../services/leveling/levelRoleSyncService.js";
 import { initRiffyAfterReady } from "../services/music/riffySetup.js";
 import { startXpResetScheduler } from '../services/leveling/xpSystem.js';
+import { warmAllGuildLeaderboardCaches } from '../services/leveling/leaderboardCache.js';
 
 export default {
   name: Events.ClientReady,
@@ -53,6 +54,9 @@ export default {
       );
 
       startXpResetScheduler(client);
+
+      // Preload leaderboards in the background so the first /rank and /leaderboard are instant.
+      warmAllGuildLeaderboardCaches(client).catch((err) => logger.warn('Leaderboard warm-up failed:', err?.message || err));
     } catch (error) {
       logger.error("Error in ready event:", error);
     }
