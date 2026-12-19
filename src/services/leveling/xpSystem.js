@@ -12,7 +12,10 @@ import {
   getXpToNextLevel,
   getPeriodResetState,
   setPeriodResetState,
+  normalizeRoleRewardRules,
 } from './leveling.js';
+import { computeAwardedXp } from './xpPipeline.js';
+import { syncLevelRoleRewards } from './levelRoleSyncService.js';
 import { logEvent, EVENT_TYPES } from '../loggingService.js';
 import { formatLogLine } from '../../utils/logging/logEmbeds.js';
 import { Mutex } from '../../utils/mutex.js';
@@ -309,7 +312,13 @@ export function startXpResetScheduler(client) {
   logger.info('XP weekly & monthly reset scheduler initialized (restart-proof).');
 }
 
-export const addXp = wrapServiceBoundary(async function addXp(client, guild, member, xpToAdd) {
+export const addXp = wrapServiceBoundary(async function addXp(
+  client,
+  guild,
+  member,
+  xpToAdd,
+  options = {}
+) {
   const lockKey = `leveling:${guild.id}:${member.user.id}`;
   return await Mutex.runExclusive(lockKey, async () => {
     if (!xpToAdd || xpToAdd <= 0) {
@@ -322,33 +331,67 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
       return null;
     }
 
+    const source = options.source || 'message';
+    const pipelineResult =
+      options.skipPipeline === true
+        ? {
+            allowed: true,
+            awardedXp: Math.max(0, Math.floor(Number(xpToAdd) || 0)),
+            multiplier: 1,
+            appliedBoosts: [],
+            capped: false,
+          }
+        : await computeAwardedXp({
+            client,
+            guild,
+            member,
+            channel: options.channel || null,
+            source,
+            baseXp: xpToAdd,
+            config,
+            now: options.now || new Date(),
+            eventKey: options.eventKey,
+          });
+
+    if (!pipelineResult?.allowed || !pipelineResult.awardedXp || pipelineResult.awardedXp <= 0) {
+      return null;
+    }
+
+    const finalXp = Math.max(0, Math.floor(Number(pipelineResult.awardedXp) || 0));
+    const curveConfig = config.curveConfig || null;
+
     const levelData = await getUserLevelData(client, guild.id, member.user.id);
     const initialLevel = levelData.level;
 
-    levelData.xp += xpToAdd;
-    levelData.totalXp += xpToAdd;
-    levelData.weeklyXp = (Number(levelData.weeklyXp) || 0) + xpToAdd;
-    levelData.monthlyXp = (Number(levelData.monthlyXp) || 0) + xpToAdd;
+    levelData.xp += finalXp;
+    levelData.totalXp += finalXp;
+    levelData.weeklyXp = (Number(levelData.weeklyXp) || 0) + finalXp;
+    levelData.monthlyXp = (Number(levelData.monthlyXp) || 0) + finalXp;
     levelData.lastMessage = Date.now();
 
-    let xpNeededForNextLevel = getXpForLevel(levelData.level);
+    let xpNeededForNextLevel = getXpForLevel(levelData.level, curveConfig);
     let didLevelUp = false;
 
     while (levelData.xp >= xpNeededForNextLevel && levelData.level < 1000) {
       levelData.xp -= xpNeededForNextLevel;
       levelData.level += 1;
       didLevelUp = true;
-      xpNeededForNextLevel = getXpForLevel(levelData.level);
+      xpNeededForNextLevel = getXpForLevel(levelData.level, curveConfig);
 
       logger.info(`✦ ${member.user.tag} leveled up to level ${levelData.level} in ${guild.name}`);
     }
 
+    let roleSyncResult = null;
     if (didLevelUp) {
-      if (config.roleRewards) {
-        await syncHighestRoleReward(guild, member, config.roleRewards, levelData.level);
-      }
+      roleSyncResult = await syncLevelRoleRewards({
+        guild,
+        member,
+        level: levelData.level,
+        config,
+        highestOnly: Boolean(options.highestOnly),
+      });
 
-      if (config.announceLevelUp) {
+      if (config.announceLevelUp && options.announce !== false) {
         await sendLevelUpAnnouncement(guild, member, levelData, config, initialLevel);
       }
 
@@ -361,6 +404,7 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
             title: 'Level Up',
             lines: [
               formatLogLine('Member', `${member.user.tag} (\`${member.user.id}\`)`),
+              formatLogLine('Source', source),
               formatLogLine('Level Transition', `${initialLevel} ➔ ${levelData.level}`),
               formatLogLine('Levels Gained', (levelData.level - initialLevel).toString()),
               formatLogLine('Total XP', levelData.totalXp.toString()),
@@ -382,8 +426,13 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
       totalXp: levelData.totalXp,
       weeklyXp: levelData.weeklyXp,
       monthlyXp: levelData.monthlyXp,
-      xpNeeded: getXpToNextLevel(levelData.level),
+      xpNeeded: getXpToNextLevel(levelData.level, curveConfig),
+      awardedXp: finalXp,
+      multiplier: pipelineResult.multiplier ?? 1,
+      appliedBoosts: pipelineResult.appliedBoosts ?? [],
+      capped: Boolean(pipelineResult.capped),
       leveledUp: didLevelUp,
+      roleSyncResult,
     };
   });
 }, {
@@ -392,51 +441,23 @@ export const addXp = wrapServiceBoundary(async function addXp(client, guild, mem
   userMessage: 'Failed to award XP. Please try again.',
 });
 
-async function syncHighestRoleReward(guild, member, roleRewards, currentLevel) {
-  try {
-    const entries = Object.entries(roleRewards)
-      .map(([reqLevel, roleId]) => ({
-        reqLevel: Number(reqLevel),
-        roleId: String(roleId),
-      }))
-      .filter(entry => Number.isFinite(entry.reqLevel) && entry.roleId)
-      .sort((a, b) => a.reqLevel - b.reqLevel);
-
-    if (entries.length === 0) {
-      return;
-    }
-
-    const earnedEntries = entries.filter(entry => entry.reqLevel <= currentLevel);
-    const highestEntry = earnedEntries.length > 0 ? earnedEntries[earnedEntries.length - 1] : null;
-    const highestRoleId = highestEntry ? highestEntry.roleId : null;
-
-    for (const entry of entries) {
-      if (entry.roleId !== highestRoleId && member.roles.cache.has(entry.roleId)) {
-        const oldRole = guild.roles.cache.get(entry.roleId);
-        await member.roles.remove(entry.roleId, `Replaced by higher level reward at level ${currentLevel}`).catch(err => {
-          logger.warn(`Could not remove lower level role ${entry.roleId} from ${member.user.id}:`, err.message);
-        });
-        if (oldRole) {
-          logger.info(`✦ Removed lower role ${oldRole.name} from ${member.user.tag} (level ${currentLevel})`);
-        }
-      }
-    }
-
-    if (highestEntry) {
-      const highestRole = guild.roles.cache.get(highestEntry.roleId);
-      if (!highestRole) {
-        logger.warn(`Role ${highestEntry.roleId} not found for level ${highestEntry.reqLevel} reward in guild ${guild.id}`);
-        return;
-      }
-
-      if (!member.roles.cache.has(highestEntry.roleId)) {
-        await member.roles.add(highestRole, `Level ${highestEntry.reqLevel} highest reward (at level ${currentLevel})`);
-        logger.info(`✦ Awarded highest role ${highestRole.name} to ${member.user.tag} for level ${currentLevel}`);
-      }
-    }
-  } catch (error) {
-    logger.error(`Failed to sync role rewards for ${member.user.id}:`, error);
+export async function syncMemberLevelRoleRewards(guild, member, level, config = null, highestOnly = false) {
+  const resolvedConfig = config || (await getLevelingConfig(guild.client, guild.id));
+  const rules = normalizeRoleRewardRules(
+    resolvedConfig?.roleRewardRules,
+    resolvedConfig?.roleRewards
+  );
+  if (rules.length === 0) {
+    return { added: [], removed: [], failures: [] };
   }
+
+  return await syncLevelRoleRewards({
+    guild,
+    member,
+    level,
+    config: { ...resolvedConfig, roleRewardRules: rules },
+    highestOnly,
+  });
 }
 
 async function sendLevelUpAnnouncement(guild, member, levelData, config, oldLevel) {
@@ -455,7 +476,7 @@ async function sendLevelUpAnnouncement(guild, member, levelData, config, oldLeve
       return;
     }
 
-    const nextXp = getXpToNextLevel(levelData.level);
+    const nextXp = getXpToNextLevel(levelData.level, config.curveConfig || null);
     const message = (config.levelUpMessage || '{user} leveled up from **{oldLevel}** ➔ **{level}**!')
       .replace(/{user}/g, member.toString())
       .replace(/{oldLevel}/g, oldLevel)
