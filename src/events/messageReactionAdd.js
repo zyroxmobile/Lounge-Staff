@@ -1,0 +1,55 @@
+import { Events } from 'discord.js';
+import { getLevelingConfig, addXp } from '../services/leveling/leveling.js';
+import { evaluateReactionXp } from '../services/leveling/reactionXp.js';
+import { logger } from '../utils/logger.js';
+
+export default {
+  name: Events.MessageReactionAdd,
+  async execute(reaction, user, client) {
+    try {
+      if (!user || user.bot) return;
+
+      if (reaction.partial) {
+        await reaction.fetch().catch(() => null);
+      }
+      if (reaction.message?.partial) {
+        await reaction.message.fetch().catch(() => null);
+      }
+
+      const guild = reaction.message?.guild;
+      if (!guild) return;
+
+      const config = await getLevelingConfig(client, guild.id);
+      if (!config?.enabled || config?.sources?.reaction === false) return;
+
+      const reactorMember =
+        guild.members.cache.get(user.id) || (await guild.members.fetch(user.id).catch(() => null));
+      const reactorRoleIds = reactorMember ? [...reactorMember.roles.cache.keys()] : [];
+
+      let authorRoleIds = [];
+      const authorId = reaction.message.author?.id;
+      if (authorId && authorId !== user.id) {
+        const authorMember =
+          guild.members.cache.get(authorId) || (await guild.members.fetch(authorId).catch(() => null));
+        authorRoleIds = authorMember ? [...authorMember.roles.cache.keys()] : [];
+      }
+
+      const awards = evaluateReactionXp({
+        reaction,
+        user,
+        config,
+        reactorRoleIds,
+        authorRoleIds,
+      });
+
+      for (const award of awards) {
+        await addXp(client, guild.id, award.userId, award.xp, {
+          source: 'reaction',
+          channelId: reaction.message.channel?.id,
+        });
+      }
+    } catch (err) {
+      logger.error('[messageReactionAdd] XP evaluation failed:', err);
+    }
+  },
+};
