@@ -7,13 +7,84 @@ import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
 import { getUserLevelKey, getUserLevelPrefix } from '../../utils/database/keys.js';
 import { botConfig } from '../../config/bot.js';
 import { Mutex } from '../../utils/mutex.js';
+import {
+  XP_CURVES,
+  normalizeCurveConfig,
+  getXpForLevel as getCurveXpForLevel,
+  getLevelProgress,
+} from './xpCurve.js';
+
+export { XP_CURVES, normalizeCurveConfig, getLevelProgress };
 
 const BASE_XP = 100;
 const MAX_LEVEL = 1000;
 const MIN_LEVEL = 0;
-const ROYAL_COLOR = botConfig.embeds?.colors?.primary || '#6B3FA0';
+const EMERALD_COLOR = '#2ECC71';
+const ROYAL_COLOR = botConfig.embeds?.colors?.primary || EMERALD_COLOR;
 
-export function getXpForLevel(level) {
+export function normalizeRoleRewardRules(rawRules, legacyRoleRewards = {}) {
+  const rules = [];
+  const seen = new Set();
+
+  const pushRule = (rule) => {
+    if (!rule || typeof rule !== 'object') return;
+    const roleId = String(rule.roleId || '').trim();
+    const level = Math.max(1, Math.min(Number(rule.level) || 0, MAX_LEVEL));
+    if (!roleId || level < 1) return;
+
+    const stackable = rule.stackable !== undefined ? Boolean(rule.stackable) : true;
+    const removePrevious = Boolean(rule.removePrevious);
+    const key = `${level}:${roleId}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    rules.push({
+      level,
+      roleId,
+      stackable,
+      removePrevious,
+    });
+  };
+
+  if (Array.isArray(rawRules)) {
+    for (const entry of rawRules) pushRule(entry);
+  } else if (rawRules && typeof rawRules === 'object') {
+    for (const [levelKey, value] of Object.entries(rawRules)) {
+      const level = Number(levelKey);
+      if (Array.isArray(value)) {
+        for (const item of value) {
+          if (typeof item === 'string') {
+            pushRule({ level, roleId: item, stackable: true, removePrevious: false });
+          } else if (item && typeof item === 'object') {
+            pushRule({ ...item, level: item.level ?? level });
+          }
+        }
+      } else if (typeof value === 'string') {
+        pushRule({ level, roleId: value, stackable: true, removePrevious: false });
+      } else if (value && typeof value === 'object') {
+        pushRule({ ...value, level: value.level ?? level });
+      }
+    }
+  }
+
+  if (rules.length === 0 && legacyRoleRewards && typeof legacyRoleRewards === 'object') {
+    for (const [levelKey, value] of Object.entries(legacyRoleRewards)) {
+      const level = Number(levelKey);
+      if (typeof value === 'string') {
+        pushRule({ level, roleId: value, stackable: true, removePrevious: false });
+      } else if (Array.isArray(value)) {
+        for (const roleId of value) {
+          pushRule({ level, roleId, stackable: true, removePrevious: false });
+        }
+      }
+    }
+  }
+
+  rules.sort((a, b) => a.level - b.level || a.roleId.localeCompare(b.roleId));
+  return rules;
+}
+
+export function getXpForLevel(level, curveConfig = null) {
   if (!Number.isInteger(level) || level < 0 || level > MAX_LEVEL) {
     throw new TitanBotError(
       `Invalid level: ${level}. Must be between ${MIN_LEVEL} and ${MAX_LEVEL}`,
@@ -21,10 +92,13 @@ export function getXpForLevel(level) {
       'The level must be a valid number.'
     );
   }
+  if (curveConfig && typeof curveConfig === 'object') {
+    return getCurveXpForLevel(level, curveConfig);
+  }
   return Math.round(BASE_XP * Math.pow(level, 1.5));
 }
 
-export function getLevelFromXp(xp) {
+export function getLevelFromXp(xp, curveConfig = null) {
   if (!Number.isInteger(xp) || xp < 0) {
     throw new TitanBotError(
       `Invalid XP: ${xp}`,
@@ -36,8 +110,8 @@ export function getLevelFromXp(xp) {
   let level = 0;
   let xpNeeded = 0;
 
-  while (xp >= getXpForLevel(level) && level < MAX_LEVEL) {
-    xpNeeded = getXpForLevel(level);
+  while (xp >= getXpForLevel(level, curveConfig) && level < MAX_LEVEL) {
+    xpNeeded = getXpForLevel(level, curveConfig);
     xp -= xpNeeded;
     level++;
   }
@@ -45,14 +119,14 @@ export function getLevelFromXp(xp) {
   return {
     level: Math.min(level, MAX_LEVEL),
     currentXp: xp,
-    xpNeeded: getXpForLevel(Math.min(level, MAX_LEVEL))
+    xpNeeded: getXpForLevel(Math.min(level, MAX_LEVEL), curveConfig),
   };
 }
 
-export function calculateTotalXp(level, currentXp = 0) {
+export function calculateTotalXp(level, currentXp = 0, curveConfig = null) {
   let total = currentXp;
   for (let i = 0; i < level; i++) {
-    total += getXpForLevel(i);
+    total += getXpForLevel(i, curveConfig);
   }
   return total;
 }
@@ -62,9 +136,9 @@ export function calculateTotalXp(level, currentXp = 0) {
  * This mirrors the loop in xpSystem.addXp (it spends getXpForLevel(level) per level-up),
  * so progress bars always match when a level-up really happens.
  */
-export function getXpToNextLevel(level) {
+export function getXpToNextLevel(level, curveConfig = null) {
   const lvl = Math.max(0, Math.min(Math.floor(Number(level) || 0), MAX_LEVEL));
-  return Math.max(1, getXpForLevel(lvl));
+  return Math.max(1, getXpForLevel(lvl, curveConfig));
 }
 
 // Lets the leaderboard cache stay in sync with every save/delete without a circular import.
@@ -277,13 +351,27 @@ export async function getLevelingConfig(client, guildId) {
     ignoredRoles: [],
     blacklistedUsers: [],
     roleRewards: {},
+    roleRewardRules: [],
+    curveConfig: normalizeCurveConfig({
+      curve: XP_CURVES.EXPONENTIAL,
+      baseXp: BASE_XP,
+      multiplier: 1.5,
+      linearStep: 150,
+      maxLevel: null,
+    }),
     announceLevelUp: true,
-    xpMultiplier: 1
+    xpMultiplier: 1,
   };
 
   try {
     const guildConfig = await getGuildConfig(client, guildId);
     const saved = guildConfig?.leveling || {};
+    const curveConfig = normalizeCurveConfig({
+      ...defaults.curveConfig,
+      ...(saved.curveConfig || {}),
+    });
+    const roleRewardRules = normalizeRoleRewardRules(saved.roleRewardRules, saved.roleRewards);
+
     return {
       ...defaults,
       ...saved,
@@ -291,6 +379,8 @@ export async function getLevelingConfig(client, guildId) {
         min: saved.xpPerMessage?.min ?? saved.xpRange?.min ?? defaults.xpPerMessage.min,
         max: saved.xpPerMessage?.max ?? saved.xpRange?.max ?? defaults.xpPerMessage.max,
       },
+      curveConfig,
+      roleRewardRules,
     };
   } catch (error) {
     logger.error(`Error getting leveling config for guild ${guildId}:`, error);
@@ -409,7 +499,28 @@ export async function saveLevelingConfig(client, guildId, config) {
       );
     }
 
-    guildConfig.leveling = config;
+    const existingLeveling = guildConfig?.leveling || {};
+    const mergedLeveling = {
+      ...existingLeveling,
+      ...config,
+    };
+
+    mergedLeveling.curveConfig = normalizeCurveConfig({
+      curve: XP_CURVES.EXPONENTIAL,
+      baseXp: BASE_XP,
+      multiplier: 1.5,
+      linearStep: 150,
+      maxLevel: null,
+      ...(existingLeveling.curveConfig || {}),
+      ...(config.curveConfig || {}),
+    });
+
+    mergedLeveling.roleRewardRules = normalizeRoleRewardRules(
+      config.roleRewardRules ?? existingLeveling.roleRewardRules,
+      config.roleRewards ?? existingLeveling.roleRewards
+    );
+
+    guildConfig.leveling = mergedLeveling;
     await setGuildConfig(client, guildId, guildConfig);
 
     logger.info(`Leveling config updated for guild ${guildId}`);
@@ -456,7 +567,7 @@ export async function addLevels(client, guildId, userId, levels) {
     }
 
     const newXp = 0;
-    const newTotalXp = calculateTotalXp(newLevel, newXp);
+    const newTotalXp = calculateTotalXp(newLevel, newXp, levelingConfig.curveConfig);
 
     userData.level = newLevel;
     userData.xp = newXp;
@@ -496,91 +607,4 @@ export async function removeLevels(client, guildId, userId, levels) {
       );
     }
 
-    const userData = await getUserLevelData(client, guildId, userId);
-    const newLevel = Math.max(MIN_LEVEL, userData.level - levels);
-
-    const newXp = 0;
-    const newTotalXp = calculateTotalXp(newLevel, newXp);
-
-    userData.level = newLevel;
-    userData.xp = newXp;
-    userData.totalXp = newTotalXp;
-
-    await saveUserLevelData(client, guildId, userId, userData);
-
-    logger.info(`Removed ${levels} levels from user ${userId} in guild ${guildId}`);
-    return userData;
-  } catch (error) {
-    logger.error(`Error removing levels for user ${userId}:`, error);
-    if (error instanceof TitanBotError) throw error;
-    throw new TitanBotError(
-      `Failed to remove levels: ${error.message}`,
-      ErrorTypes.DATABASE,
-      'Could not remove levels at this time.'
-    );
-  }
-}
-
-export async function setUserLevel(client, guildId, userId, level) {
-  try {
-    const levelingConfig = await getLevelingConfig(client, guildId);
-    if (!levelingConfig?.enabled) {
-      throw new TitanBotError(
-        'Leveling system is disabled on this server',
-        ErrorTypes.CONFIGURATION,
-        'The leveling system is currently disabled on this server.'
-      );
-    }
-
-    if (!Number.isInteger(level) || level < MIN_LEVEL || level > MAX_LEVEL) {
-      throw new TitanBotError(
-        `Invalid level: ${level}`,
-        ErrorTypes.VALIDATION,
-        `Level must be between ${MIN_LEVEL} and ${MAX_LEVEL}.`
-      );
-    }
-
-    const userData = await getUserLevelData(client, guildId, userId);
-
-    const newXp = 0;
-    const newTotalXp = calculateTotalXp(level, newXp);
-
-    userData.level = level;
-    userData.xp = newXp;
-    userData.totalXp = newTotalXp;
-
-    await saveUserLevelData(client, guildId, userId, userData);
-
-    logger.info(`Set level for user ${userId} to ${level} in guild ${guildId}`);
-    return userData;
-  } catch (error) {
-    logger.error(`Error setting level for user ${userId}:`, error);
-    if (error instanceof TitanBotError) throw error;
-    throw new TitanBotError(
-      `Failed to set level: ${error.message}`,
-      ErrorTypes.DATABASE,
-      'Could not set level at this time.'
-    );
-  }
-}
-
-export async function deleteUserLevelData(client, guildId, userId) {
-  try {
-    if (!guildId || !userId) {
-      throw new TitanBotError(
-        'Guild ID and User ID are required',
-        ErrorTypes.VALIDATION
-      );
-    }
-
-    const key = getUserLevelKey(guildId, userId);
-    await client.db.delete(key);
-    notifyLevelDataChanged(guildId, userId, null);
-
-    logger.debug(`Deleted level data for user ${userId} in guild ${guildId}`);
-  } catch (error) {
-    logger.error(`Error deleting level data for user ${userId}:`, error);
-    if (error instanceof TitanBotError) throw error;
-    logger.warn(`Could not delete level data for user ${userId} in guild ${guildId}`);
-  }
-}
+    const use
