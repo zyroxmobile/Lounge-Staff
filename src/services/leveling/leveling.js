@@ -607,4 +607,91 @@ export async function removeLevels(client, guildId, userId, levels) {
       );
     }
 
-    const use
+    const userData = await getUserLevelData(client, guildId, userId);
+    const newLevel = Math.max(MIN_LEVEL, userData.level - levels);
+
+    const newXp = 0;
+    const newTotalXp = calculateTotalXp(newLevel, newXp, levelingConfig.curveConfig);
+
+    userData.level = newLevel;
+    userData.xp = newXp;
+    userData.totalXp = newTotalXp;
+
+    await saveUserLevelData(client, guildId, userId, userData);
+
+    logger.info(`Removed ${levels} levels from user ${userId} in guild ${guildId}`);
+    return userData;
+  } catch (error) {
+    logger.error(`Error removing levels for user ${userId}:`, error);
+    if (error instanceof TitanBotError) throw error;
+    throw new TitanBotError(
+      `Failed to remove levels: ${error.message}`,
+      ErrorTypes.DATABASE,
+      'Could not remove levels at this time.'
+    );
+  }
+}
+
+export async function setUserLevel(client, guildId, userId, level) {
+  try {
+    const levelingConfig = await getLevelingConfig(client, guildId);
+    if (!levelingConfig?.enabled) {
+      throw new TitanBotError(
+        'Leveling system is disabled on this server',
+        ErrorTypes.CONFIGURATION,
+        'The leveling system is currently disabled on this server.'
+      );
+    }
+
+    if (!Number.isInteger(level) || level < MIN_LEVEL || level > MAX_LEVEL) {
+      throw new TitanBotError(
+        `Invalid level: ${level}`,
+        ErrorTypes.VALIDATION,
+        `Level must be between ${MIN_LEVEL} and ${MAX_LEVEL}.`
+      );
+    }
+
+    const userData = await getUserLevelData(client, guildId, userId);
+
+    const newXp = 0;
+    const newTotalXp = calculateTotalXp(level, newXp, levelingConfig.curveConfig);
+
+    userData.level = level;
+    userData.xp = newXp;
+    userData.totalXp = newTotalXp;
+
+    await saveUserLevelData(client, guildId, userId, userData);
+
+    logger.info(`Set level for user ${userId} to ${level} in guild ${guildId}`);
+    return userData;
+  } catch (error) {
+    logger.error(`Error setting level for user ${userId}:`, error);
+    if (error instanceof TitanBotError) throw error;
+    throw new TitanBotError(
+      `Failed to set level: ${error.message}`,
+      ErrorTypes.DATABASE,
+      'Could not set level at this time.'
+    );
+  }
+}
+
+export async function deleteUserLevelData(client, guildId, userId) {
+  try {
+    if (!guildId || !userId) {
+      throw new TitanBotError(
+        'Guild ID and User ID are required',
+        ErrorTypes.VALIDATION
+      );
+    }
+
+    const key = getUserLevelKey(guildId, userId);
+    await client.db.delete(key);
+    notifyLevelDataChanged(guildId, userId, null);
+
+    logger.debug(`Deleted level data for user ${userId} in guild ${guildId}`);
+  } catch (error) {
+    logger.error(`Error deleting level data for user ${userId}:`, error);
+    if (error instanceof TitanBotError) throw error;
+    logger.warn(`Could not delete level data for user ${userId} in guild ${guildId}`);
+  }
+}
