@@ -9,13 +9,12 @@ import {
 import { sanitizeInput } from '../utils/validation.js';
 import { logger } from '../utils/logger.js';
 import { handleMusicVoiceState } from '../services/music/musicVoiceState.js';
-import { getLevelingConfig, addXp } from '../services/leveling/leveling.js';
+import { getLevelingConfig } from '../services/leveling/leveling.js';
 import {
     trackVoiceStateUpdate,
     computeVoiceSessionAward,
     getActiveVoiceSessions
 } from '../services/leveling/voiceXp.js';
-import { getLevelingConfig } from '../services/leveling/leveling.js';
 import { addXp } from '../services/leveling/xpSystem.js';
 
 const channelCreationCooldown = new Map();
