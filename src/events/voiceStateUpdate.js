@@ -47,9 +47,9 @@ async function settleVoiceXpSession(client, session, guild, channel, nowMs = Dat
     });
 
     if (award.allowed && award.xp > 0) {
-        await addXp(client, guild.id, session.userId, award.xp, {
+        await addXp(client, guild, member, award.xp, {
             source: 'voice',
-            channelId: channel.id
+            channel
         });
     }
 }
