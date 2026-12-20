@@ -1,12 +1,27 @@
+import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } from 'discord.js';
 import { createEmbed } from '../../utils/embeds.js';
 import { createAllCommandsMenu } from './helpSelectMenus.js';
-import { createInitialHelpMenu } from '../../commands/Core/help.js';
-import { ActionRowBuilder, ButtonBuilder, ButtonStyle, MessageFlags } from 'discord.js';
 import { logger } from '../../utils/logger.js';
 
-const BACK_BUTTON_ID = "help-back-to-main";
-const PAGINATION_PREFIX = "help-page";
-const BUG_REPORT_BUTTON_ID = "help-bug-report";
+const EMERALD_COLOR = '#2ECC71';
+const BACK_BUTTON_ID = 'help-back-to-main';
+const PAGINATION_PREFIX = 'help-page';
+const BUG_REPORT_BUTTON_ID = 'help-bug-report';
+
+function createFallbackHelpMenu(client) {
+    const embed = new EmbedBuilder()
+        .setColor(EMERALD_COLOR)
+        .setTitle('Lounge Staff — Help Categories')
+        .setDescription(
+            'Run `/help` to browse categories, or `/help category:` to view commands in a specific category.'
+        )
+        .setFooter({
+            text: client?.user?.username || 'Lounge Staff',
+            iconURL: client?.user?.displayAvatarURL?.() || undefined,
+        });
+
+    return { embeds: [embed], components: [] };
+}
 
 export const helpBackButton = {
     name: BACK_BUTTON_ID,
@@ -16,7 +31,7 @@ export const helpBackButton = {
                 await interaction.deferUpdate();
             }
 
-            const { embeds, components } = await createInitialHelpMenu(client);
+            const { embeds, components } = createFallbackHelpMenu(client);
             await interaction.editReply({
                 embeds,
                 components,
