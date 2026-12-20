@@ -3,6 +3,11 @@ import { logEvent, EVENT_TYPES } from '../services/loggingService.js';
 import { logger } from '../utils/logger.js';
 import { formatLogLine } from '../utils/logging/logEmbeds.js';
 
+const getReactionRoleMessage =
+  globalThis.getReactionRoleMessage || (async () => null);
+const deleteReactionRoleMessage =
+  globalThis.deleteReactionRoleMessage || (async () => null);
+
 const MAX_LOGGED_MESSAGE_CONTENT_LENGTH = 1024;
 
 export default {
