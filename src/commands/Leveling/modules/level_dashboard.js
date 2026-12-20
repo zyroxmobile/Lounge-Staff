@@ -30,6 +30,7 @@ import { botHasPermission } from '../../../utils/permissionGuard.js';
 import { startDashboardSession } from '../../../utils/dashboardSession.js';
 
 const EMERALD_COLOR = '#2ECC71';
+const VALID_STACKING_POLICIES = ['highest', 'additive', 'multiplicative'];
 
 function buildDashboardEmbed(cfg, guild) {
     const channel = cfg.levelUpChannel ? `<#${cfg.levelUpChannel}>` : '`Not set`';
@@ -410,8 +411,186 @@ async function handleCurveConfig(selectInteraction, rootInteraction, cfg, guildI
     const linearStep = Number(submitted.fields.getTextInputValue('linear_step').trim());
     const rawMaxLevel = Number(submitted.fields.getTextInputValue('max_level').trim() || '0');
 
-    if (!Number.isFinite(baseXp) || baseXp < 10 || !Number.isFinite(multiplier) || multiplier < 0.1 || !Number.isFinite(linearStep) || linearStep < 10) {
-        await replyUserError(submitted, {            type: ErrorTypes.VALIDATION,
+    if (
+        !Number.isFinite(baseXp) || baseXp < 10 ||
+        !Number.isFinite(multiplier) || multiplier < 0.1 ||
+        !Number.isFinite(linearStep) || linearStep < 10 ||
+        !Number.isFinite(rawMaxLevel) || rawMaxLevel < 0 || rawMaxLevel > 1000
+    ) {
+        await replyUserError(submitted, {
+            type: ErrorTypes.VALIDATION,
+            message: 'Check your numbers: Base XP >= 10, Multiplier >= 0.1, Linear step >= 10, Max level 0–1000.',
+        });
+        return;
+    }
+
+    const maxLevel = rawMaxLevel > 0 ? Math.floor(rawMaxLevel) : null;
+
+    cfg.curveConfig = normalizeCurveConfig({
+        curve: rawCurve,
+        baseXp: Math.floor(baseXp),
+        multiplier,
+        linearStep: Math.floor(linearStep),
+        maxLevel,
+    });
+
+    await saveLevelingConfig(client, guildId, cfg);
+
+    await submitted.reply({
+        embeds: [
+            successEmbed(
+                '📈 Progression Curve Updated',
+                `Curve set to **${cfg.curveConfig.curve}** (base **${cfg.curveConfig.baseXp}**, mult **${cfg.curveConfig.multiplier}**, step **${cfg.curveConfig.linearStep}**, cap **${cfg.curveConfig.maxLevel ?? '∞'}**).`,
+            ),
+        ],
+        flags: MessageFlags.Ephemeral,
+    });
+
+    await refreshDashboard(rootInteraction, cfg, guildId);
+}
+
+async function handleBoostPolicy(selectInteraction, rootInteraction, cfg, guildId, client) {
+    const boosts = cfg.xpBoosts || {};
+    const currentPolicy = boosts.stackingPolicy || cfg.boostStackingPolicy || 'highest';
+    const currentCap = boosts.maxXpPerAward ?? cfg.maxXpPerAward ?? 0;
+
+    const modal = new ModalBuilder()
+        .setCustomId(`level_cfg_boost_policy_${guildId}`)
+        .setTitle('🚀 Boost Stacking & Cap');
+
+    const policyInput = new TextInputBuilder()
+        .setCustomId('stacking_policy')
+        .setLabel('Policy (highest, additive, multiplicative)')
+        .setStyle(TextInputStyle.Short)
+        .setValue(currentPolicy)
+        .setRequired(true);
+
+    const capInput = new TextInputBuilder()
+        .setCustomId('max_xp_cap')
+        .setLabel('Max XP per award (0 or blank for none)')
+        .setStyle(TextInputStyle.Short)
+        .setValue(String(currentCap || 0))
+        .setRequired(false);
+
+    modal.addComponents(
+        new ActionRowBuilder().addComponents(policyInput),
+        new ActionRowBuilder().addComponents(capInput),
+    );
+
+    await selectInteraction.showModal(modal);
+
+    const submitted = await selectInteraction
+        .awaitModalSubmit({
+            filter: i => i.customId === `level_cfg_boost_policy_${guildId}` && i.user.id === selectInteraction.user.id,
+            time: 120_000,
+        })
+        .catch(() => null);
+
+    if (!submitted) return;
+
+    const policy = submitted.fields.getTextInputValue('stacking_policy').trim().toLowerCase();
+    if (!VALID_STACKING_POLICIES.includes(policy)) {
+        await replyUserError(submitted, {
+            type: ErrorTypes.VALIDATION,
+            message: 'Policy must be **highest**, **additive**, or **multiplicative**.',
+        });
+        return;
+    }
+
+    const rawCap = Number(submitted.fields.getTextInputValue('max_xp_cap').trim() || '0');
+    if (!Number.isFinite(rawCap) || rawCap < 0 || rawCap > 1000000) {
+        await replyUserError(submitted, {
+            type: ErrorTypes.VALIDATION,
+            message: 'Max XP cap must be a number between **0** and **1,000,000**.',
+        });
+        return;
+    }
+
+    const maxXpPerAward = rawCap > 0 ? Math.floor(rawCap) : null;
+
+    cfg.xpBoosts = {
+        ...boosts,
+        stackingPolicy: policy,
+        maxXpPerAward,
+    };
+    cfg.boostStackingPolicy = policy;
+    cfg.maxXpPerAward = maxXpPerAward;
+
+    await saveLevelingConfig(client, guildId, cfg);
+
+    await submitted.reply({
+        embeds: [
+            successEmbed(
+                '🚀 Boost Settings Updated',
+                `Stacking policy: **${policy}** • Max XP cap: **${maxXpPerAward ?? 'None'}**.`,
+            ),
+        ],
+        flags: MessageFlags.Ephemeral,
+    });
+
+    await refreshDashboard(rootInteraction, cfg, guildId);
+}
+
+async function handleRoleRewardAdd(selectInteraction, rootInteraction, cfg, guildId, client) {
+    const modal = new ModalBuilder()
+        .setCustomId(`level_cfg_role_reward_add_${guildId}`)
+        .setTitle('🏆 Add Role Reward Rule');
+
+    const levelInput = new TextInputBuilder()
+        .setCustomId('reward_level')
+        .setLabel('Level (1–1000)')
+        .setStyle(TextInputStyle.Short)
+        .setValue('1')
+        .setRequired(true);
+
+    const stackableInput = new TextInputBuilder()
+        .setCustomId('stackable')
+        .setLabel('Stackable? (true or false)')
+        .setStyle(TextInputStyle.Short)
+        .setValue('true')
+        .setRequired(true);
+
+    const removePrevInput = new TextInputBuilder()
+        .setCustomId('remove_previous')
+        .setLabel('Remove previous level roles? (true or false)')
+        .setStyle(TextInputStyle.Short)
+        .setValue('false')
+        .setRequired(true);
+
+    const roleSelect = new RoleSelectMenuBuilder()
+        .setCustomId('reward_role')
+        .setPlaceholder('Select reward role...')
+        .setMinValues(1)
+        .setMaxValues(1)
+        .setRequired(true);
+
+    const roleLabel = new LabelBuilder()
+        .setLabel('Reward Role')
+        .setDescription('Role awarded when a member reaches that level')
+        .setRoleSelectMenuComponent(roleSelect);
+
+    modal.addComponents(
+        new ActionRowBuilder().addComponents(levelInput),
+        new ActionRowBuilder().addComponents(stackableInput),
+        new ActionRowBuilder().addComponents(removePrevInput),
+    );
+    modal.addLabelComponents(roleLabel);
+
+    await selectInteraction.showModal(modal);
+
+    const submitted = await selectInteraction
+        .awaitModalSubmit({
+            filter: i => i.customId === `level_cfg_role_reward_add_${guildId}` && i.user.id === selectInteraction.user.id,
+            time: 120_000,
+        })
+        .catch(() => null);
+
+    if (!submitted) return;
+
+    const level = parseInt(submitted.fields.getTextInputValue('reward_level').trim(), 10);
+    if (isNaN(level) || level < 1 || level > 1000) {
+        await replyUserError(submitted, {
+            type: ErrorTypes.VALIDATION,
             message: 'Level must be a whole number between **1** and **1000**.',
         });
         return;
@@ -433,7 +612,7 @@ async function handleCurveConfig(selectInteraction, rootInteraction, cfg, guildI
     await submitted.reply({
         embeds: [
             successEmbed(
-                'Role Reward Rule Added',
+                '🏆 Role Reward Rule Added',
                 `<@&${roleId}> will be awarded at level **${level}** (${stackable ? 'stackable' : 'non-stackable'}${removePrevious ? ', removes previous roles' : ''}).`,
             ),
         ],
@@ -861,5 +1040,3 @@ async function handleXpCooldown(selectInteraction, rootInteraction, cfg, guildId
 
     await refreshDashboard(rootInteraction, cfg, guildId);
 }
-
-         
