@@ -1,5 +1,6 @@
 import { Events } from 'discord.js';
-import { getLevelingConfig, addXp } from '../services/leveling/leveling.js';
+import { getLevelingConfig } from '../services/leveling/leveling.js';
+import { addXp } from '../services/leveling/xpSystem.js';
 import { evaluateReactionXp } from '../services/leveling/reactionXp.js';
 import { logger } from '../utils/logger.js';
 
@@ -43,9 +44,14 @@ export default {
       });
 
       for (const award of awards) {
-        await addXp(client, guild.id, award.userId, award.xp, {
+        const targetMember =
+          guild.members.cache.get(award.userId) ||
+          (await guild.members.fetch(award.userId).catch(() => null));
+        if (!targetMember || targetMember.user?.bot) continue;
+
+        await addXp(client, guild, targetMember, award.xp, {
           source: 'reaction',
-          channelId: reaction.message.channel?.id,
+          channel: reaction.message.channel || null,
         });
       }
     } catch (err) {
