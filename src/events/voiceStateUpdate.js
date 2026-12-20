@@ -15,6 +15,8 @@ import {
     computeVoiceSessionAward,
     getActiveVoiceSessions
 } from '../services/leveling/voiceXp.js';
+import { getLevelingConfig } from '../services/leveling/leveling.js';
+import { addXp } from '../services/leveling/xpSystem.js';
 
 const channelCreationCooldown = new Map();
 const VOICE_CREATE_COOLDOWN_MS = 2000;
