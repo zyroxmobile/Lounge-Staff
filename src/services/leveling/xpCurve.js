@@ -1,27 +1,84 @@
+
+/**
+ * Shared XP progression curve helpers.
+ *
+ * The level parameter represents the member's CURRENT level.
+ * The result is the XP required to reach the next level.
+ */
+
 export const XP_CURVES = Object.freeze({
   LINEAR: 'linear',
   EXPONENTIAL: 'exponential',
   FLAT: 'flat',
 });
 
+const DEFAULTS = Object.freeze({
+  curve: XP_CURVES.EXPONENTIAL,
+  baseXp: 100,
+  multiplier: 1.2,
+  linearStep: 150,
+  maxLevel: 1000,
+});
+
+function finiteNumber(value, fallback) {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : fallback;
+}
+
 export function normalizeCurveConfig(raw = {}) {
-  const curve = Object.values(XP_CURVES).includes(raw.curve)
-    ? raw.curve
-    : XP_CURVES.EXPONENTIAL;
+  const source = raw && typeof raw === 'object' ? raw : {};
 
-  const baseXp = Math.max(10, Number(raw.baseXp ?? 100) || 100);
-  const multiplier = Math.max(0.1, Number(raw.multiplier ?? 1.2) || 1.2);
-  const linearStep = Math.max(10, Number(raw.linearStep ?? 150) || 150);
+  const curve = Object.values(XP_CURVES).includes(source.curve)
+    ? source.curve
+    : DEFAULTS.curve;
 
-  const parsedMaxLevel = Number(raw.maxLevel);
+  const baseXp = Math.max(
+    1,
+    Math.min(
+      1_000_000_000,
+      Math.floor(finiteNumber(source.baseXp, DEFAULTS.baseXp))
+    )
+  );
 
-  const maxLevel =
-    raw.maxLevel === null ||
-    raw.maxLevel === undefined ||
-    parsedMaxLevel === 0 ||
-    !Number.isFinite(parsedMaxLevel)
-      ? 1000
-      : Math.max(1, Math.min(1000, Math.floor(parsedMaxLevel)));
+  const multiplier = Math.max(
+    1,
+    Math.min(100, finiteNumber(source.multiplier, DEFAULTS.multiplier))
+  );
+
+  const linearStep = Math.max(
+    1,
+    Math.min(
+      1_000_000_000,
+      Math.floor(finiteNumber(source.linearStep, DEFAULTS.linearStep))
+    )
+  );
+
+  // The current database/runtime contract has a hard ceiling of 1000.
+  // Do not advertise unlimited progression until every storage and
+  // level-mutation path has been upgraded to support it.
+  const rawMax = source.maxLevel;
+
+  let maxLevel;
+
+  if (
+    rawMax === undefined ||
+    rawMax === null ||
+    rawMax === 0 ||
+    rawMax === '' ||
+    (
+      typeof rawMax === 'string' &&
+      rawMax.toLowerCase() === 'unlimited'
+    )
+  ) {
+    maxLevel = DEFAULTS.maxLevel;
+  } else {
+    const parsed = Number(rawMax);
+
+    maxLevel =
+      Number.isFinite(parsed) && parsed > 0
+        ? Math.min(1000, Math.floor(parsed))
+        : DEFAULTS.maxLevel;
+  }
 
   return {
     curve,
@@ -33,53 +90,81 @@ export function normalizeCurveConfig(raw = {}) {
 }
 
 export function getXpForLevel(level, rawConfig = {}) {
-  const lvl = Math.max(0, Math.floor(Number(level) || 0));
-
-  if (lvl === 0) return 1;
+  const lvl = Math.max(
+    0,
+    Math.floor(finiteNumber(level, 0))
+  );
 
   const cfg = normalizeCurveConfig(rawConfig);
 
-  if (cfg.maxLevel !== null && lvl > cfg.maxLevel) {
+  if (lvl > cfg.maxLevel) {
     return getXpForLevel(cfg.maxLevel, cfg);
   }
 
+  let threshold;
+
   switch (cfg.curve) {
     case XP_CURVES.FLAT:
-      return Math.round(cfg.baseXp * cfg.multiplier);
+      threshold = cfg.baseXp;
+      break;
 
     case XP_CURVES.LINEAR:
-      return Math.round(
-        (cfg.baseXp + (lvl - 1) * cfg.linearStep) * cfg.multiplier
-      );
+      threshold = cfg.baseXp + lvl * cfg.linearStep;
+      break;
 
     case XP_CURVES.EXPONENTIAL:
     default:
-      return Math.round(cfg.baseXp * Math.pow(cfg.multiplier, lvl - 1));
+      threshold =
+        cfg.baseXp * Math.pow(cfg.multiplier, lvl);
+      break;
   }
+
+  if (!Number.isFinite(threshold)) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+
+  return Math.max(
+    1,
+    Math.min(Number.MAX_SAFE_INTEGER, Math.round(threshold))
+  );
 }
 
 export function getLevelProgress(xp, level, rawConfig = {}) {
   const cfg = normalizeCurveConfig(rawConfig);
-  const currentLevel = Math.max(0, Math.floor(Number(level) || 0));
-  const configuredMaximum = cfg.maxLevel ?? 1000;
-  const atCap = currentLevel >= configuredMaximum;
+
+  const currentLevel = Math.max(
+    0,
+    Math.floor(finiteNumber(level, 0))
+  );
+
+  const currentXp = Math.max(
+    0,
+    Math.floor(finiteNumber(xp, 0))
+  );
+
+  const atCap = currentLevel >= cfg.maxLevel;
 
   if (atCap) {
     return {
-      level: cfg.maxLevel,
-      currentXp: Math.max(0, Number(xp) || 0),
+      level: currentLevel,
+      currentXp,
       xpNeeded: 0,
       percentage: 100,
       isMaxLevel: true,
     };
   }
 
-  const xpNeeded = Math.max(1, getXpForLevel(currentLevel, cfg));
-  const currentXp = Math.max(0, Number(xp) || 0);
+  const xpNeeded = getXpForLevel(
+    currentLevel,
+    cfg
+  );
 
   const percentage = Math.max(
     0,
-    Math.min(100, Math.floor((currentXp / xpNeeded) * 100))
+    Math.min(
+      100,
+      Math.floor((currentXp / xpNeeded) * 100)
+    )
   );
 
   return {
