@@ -1,3 +1,4 @@
+
 import { ChannelType } from 'discord.js';
 
 const DEFAULT_COOLDOWNS_MS = Object.freeze({
@@ -10,7 +11,7 @@ const DEFAULT_COOLDOWNS_MS = Object.freeze({
 
 function stringSet(values) {
   return new Set(
-    (Array.isArray(values) ? values : []).map((value) => String(value))
+    (Array.isArray(values) ? values : []).map(String)
   );
 }
 
@@ -18,10 +19,15 @@ export class XpEligibilityService {
   constructor({ cooldownStore, dedupeStore, logger } = {}) {
     this.cooldownStore = cooldownStore || new Map();
     this.dedupeStore = dedupeStore || new Map();
+    this.messageStore = new Map();
     this.logger = logger || console;
   }
 
-  isDuplicateEvent(eventKey, ttlMs = 10_000, now = Date.now()) {
+  isDuplicateEvent(
+    eventKey,
+    ttlMs = 10_000,
+    now = Date.now()
+  ) {
     if (!eventKey) return false;
 
     const expiresAt = this.dedupeStore.get(eventKey);
@@ -32,7 +38,9 @@ export class XpEligibilityService {
 
     if (this.dedupeStore.size > 10_000) {
       for (const [key, expiry] of this.dedupeStore) {
-        if (expiry <= now) this.dedupeStore.delete(key);
+        if (expiry <= now) {
+          this.dedupeStore.delete(key);
+        }
       }
     }
 
@@ -48,8 +56,14 @@ export class XpEligibilityService {
     const elapsed = now - lastAwarded;
 
     return elapsed < cooldownMs
-      ? { allowed: false, remainingMs: cooldownMs - elapsed }
-      : { allowed: true, remainingMs: 0 };
+      ? {
+          allowed: false,
+          remainingMs: cooldownMs - elapsed,
+        }
+      : {
+          allowed: true,
+          remainingMs: 0,
+        };
   }
 
   markCooldown(key, now = Date.now()) {
@@ -61,7 +75,9 @@ export class XpEligibilityService {
       const cutoff = now - 24 * 60 * 60 * 1000;
 
       for (const [storedKey, timestamp] of this.cooldownStore) {
-        if (timestamp < cutoff) this.cooldownStore.delete(storedKey);
+        if (timestamp < cutoff) {
+          this.cooldownStore.delete(storedKey);
+        }
       }
     }
   }
@@ -89,12 +105,24 @@ export class XpEligibilityService {
         ...meta,
       });
 
-      return { eligible: false, reason, ...meta };
+      return {
+        eligible: false,
+        reason,
+        ...meta,
+      };
     };
 
-    if (!config?.enabled) return deny('leveling_disabled');
-    if (!guildId || !userId) return deny('missing_identity');
-    if (isBot) return deny('bot_user');
+    if (!config?.enabled) {
+      return deny('leveling_disabled');
+    }
+
+    if (!guildId || !userId) {
+      return deny('missing_identity');
+    }
+
+    if (isBot) {
+      return deny('bot_user');
+    }
 
     if (stringSet(config.blacklistedUsers).has(String(userId))) {
       return deny('blacklisted_user');
@@ -131,19 +159,28 @@ export class XpEligibilityService {
       config.ignoredRoles || config.ignoredRoleIds
     );
 
-    if (memberRoleIds.some((id) => ignoredRoles.has(String(id)))) {
+    if (
+      memberRoleIds.some((id) =>
+        ignoredRoles.has(String(id))
+      )
+    ) {
       return deny('ignored_role');
     }
 
     if (channel) {
       const channelId = String(channel.id || '');
-      const parentId = channel.parentId ? String(channel.parentId) : null;
+
+      const parentId = channel.parentId
+        ? String(channel.parentId)
+        : null;
 
       const ignoredChannels = stringSet(
         config.ignoredChannels || config.blacklistedChannels
       );
 
-      const whitelistedChannels = stringSet(config.whitelistedChannels);
+      const whitelistedChannels = stringSet(
+        config.whitelistedChannels
+      );
 
       if (
         ignoredChannels.has(channelId) ||
@@ -155,9 +192,14 @@ export class XpEligibilityService {
       if (config.channelMode === 'whitelist') {
         const isAllowed =
           whitelistedChannels.has(channelId) ||
-          (parentId && whitelistedChannels.has(parentId));
+          (
+            parentId &&
+            whitelistedChannels.has(parentId)
+          );
 
-        if (!isAllowed) return deny('not_whitelisted_channel');
+        if (!isAllowed) {
+          return deny('not_whitelisted_channel');
+        }
       }
 
       const isThread = [
@@ -180,6 +222,7 @@ export class XpEligibilityService {
 
     if (source === 'message') {
       const trimmed = String(content || '').trim();
+
       const minLength = Math.max(
         0,
         Number(config.minMessageLength ?? 0) || 0
@@ -189,12 +232,30 @@ export class XpEligibilityService {
         return deny('message_too_short');
       }
 
-      if (
-        config.blockDuplicateMessages &&
-        trimmed &&
-        trimmed === String(lastContent || '').trim()
-      ) {
-        return deny('duplicate_message');
+      if (config.blockDuplicateMessages && trimmed) {
+        const messageKey = `${guildId}:${userId}`;
+
+        const previous = this.messageStore.get(messageKey);
+
+        const previousContent = String(
+          lastContent || previous?.content || ''
+        ).trim();
+
+        const duplicateWindowMs = Math.max(
+          5_000,
+          Math.min(
+            10 * 60_000,
+            Number(config.duplicateMessageWindowMs) || 120_000
+          )
+        );
+
+        if (
+          previous &&
+          trimmed === previousContent &&
+          now - previous.at < duplicateWindowMs
+        ) {
+          return deny('duplicate_message');
+        }
       }
     }
 
@@ -209,7 +270,9 @@ export class XpEligibilityService {
         return deny('voice_muted_or_deafened');
       }
 
-      if (voiceState.afk === true) return deny('voice_afk');
+      if (voiceState.afk === true) {
+        return deny('voice_afk');
+      }
 
       const minParticipants = Math.max(
         2,
@@ -239,7 +302,8 @@ export class XpEligibilityService {
           ? Number(config.voiceCooldown) * 1000
           : undefined;
 
-    const fallbackMs = DEFAULT_COOLDOWNS_MS[source] ?? 60_000;
+    const fallbackMs =
+      DEFAULT_COOLDOWNS_MS[source] ?? 60_000;
 
     const cooldownMs = Math.max(
       0,
@@ -252,13 +316,47 @@ export class XpEligibilityService {
     );
 
     const cooldownKey = `${source}:${guildId}:${userId}`;
-    const cooldown = this.checkCooldown(cooldownKey, cooldownMs, now);
+
+    const cooldown = this.checkCooldown(
+      cooldownKey,
+      cooldownMs,
+      now
+    );
 
     if (!cooldown.allowed) {
       return deny('cooldown_active', {
         remainingMs: cooldown.remainingMs,
         cooldownKey,
       });
+    }
+
+    // Remember the last eligible message only after all eligibility
+    // and cooldown checks have passed.
+    if (
+      source === 'message' &&
+      config.blockDuplicateMessages
+    ) {
+      const trimmed = String(content || '').trim();
+
+      if (trimmed) {
+        this.messageStore.set(
+          `${guildId}:${userId}`,
+          {
+            content: trimmed,
+            at: now,
+          }
+        );
+
+        if (this.messageStore.size > 20_000) {
+          const cutoff = now - 10 * 60_000;
+
+          for (const [key, value] of this.messageStore) {
+            if (value.at < cutoff) {
+              this.messageStore.delete(key);
+            }
+          }
+        }
+      }
     }
 
     return {
