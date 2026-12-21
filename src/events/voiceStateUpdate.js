@@ -1,3 +1,4 @@
+
 import { ChannelType, PermissionFlagsBits } from 'discord.js';
 import {
     getJoinToCreateConfig,
@@ -26,40 +27,71 @@ const MAX_CHANNEL_NAME_LENGTH = 100;
 const FALLBACK_CHANNEL_NAME = 'Voice Room';
 const MAX_TRACKED_COOLDOWNS = 10000;
 
-async function settleVoiceXpSession(client, session, guild, channel, nowMs = Date.now()) {
+async function settleVoiceXpSession(
+    client,
+    session,
+    guild,
+    channel,
+    nowMs = Date.now(),
+    voiceStateOverride = null
+) {
     if (!guild || !channel || !session) return;
 
     const member =
         guild.members.cache.get(session.userId) ||
         (await guild.members.fetch(session.userId).catch(() => null));
+
     if (!member || member.user?.bot) return;
 
-    const config = await getLevelingConfig(client, guild.id).catch(() => null);
-    if (!config?.enabled || config?.sources?.voice === false) return;
+    const config = await getLevelingConfig(
+        client,
+        guild.id
+    ).catch(() => null);
+
+    if (
+        !config?.enabled ||
+        config?.sources?.voice === false
+    ) {
+        return;
+    }
 
     const award = computeVoiceSessionAward({
         session,
-        member,
+        member: voiceStateOverride
+            ? { ...member, voice: voiceStateOverride }
+            : member,
         channel,
         config,
         nowMs
     });
 
     if (award.allowed && award.xp > 0) {
-        await addXp(client, guild, member, award.xp, {
-            source: 'voice',
-            channel
-        });
+        await addXp(
+            client,
+            guild,
+            member,
+            award.xp,
+            {
+                source: 'voice',
+                channel,
+                // The voice session has already passed through the XP pipeline.
+                skipPipeline: true,
+                announce: true
+            }
+        );
     }
 }
 
 export default {
     name: 'voiceStateUpdate',
+
     async execute(oldState, newState, client) {
         const member = newState?.member || oldState?.member;
+
         if (!member || member.user?.bot) return;
 
         const guild = newState?.guild || oldState?.guild;
+
         if (!guild) return;
 
         const guildId = guild.id;
@@ -67,52 +99,111 @@ export default {
         const cooldownKey = `${guildId}-${userId}`;
         const nowMs = Date.now();
 
-        // 1. Voice XP session tracking & settlement on leave
+        // 1. Voice XP tracking and settlement.
         try {
-            const transition = trackVoiceStateUpdate(oldState, newState, nowMs);
-            if (transition.action === 'ended' && transition.session) {
+            const transition = trackVoiceStateUpdate(
+                oldState,
+                newState,
+                nowMs
+            );
+
+            if (
+                transition.action === 'ended' &&
+                transition.session
+            ) {
                 const leftChannel =
                     oldState?.channel ||
-                    guild.channels.cache.get(transition.session.channelId) ||
-                    (transition.session.channelId
-                        ? await guild.channels.fetch(transition.session.channelId).catch(() => null)
-                        : null);
-                await settleVoiceXpSession(client, transition.session, guild, leftChannel, nowMs);
+                    guild.channels.cache.get(
+                        transition.session.channelId
+                    ) ||
+                    (
+                        transition.session.channelId
+                            ? await guild.channels
+                                .fetch(transition.session.channelId)
+                                .catch(() => null)
+                            : null
+                    );
+
+                await settleVoiceXpSession(
+                    client,
+                    transition.session,
+                    guild,
+                    leftChannel,
+                    nowMs,
+                    oldState
+                );
             }
         } catch (error) {
-            logger.error(`Error in voice XP tracking for guild ${guildId}:`, error);
+            logger.error(
+                `Error in voice XP tracking for guild ${guildId}:`,
+                error
+            );
         }
 
-        // 2. Music voice state handling (runs regardless of JTC early returns)
+        // 2. Music voice-state handling.
         if (client.config?.features?.music) {
-            handleMusicVoiceState(client, oldState, newState).catch((error) => {
-                logger.error('Music voice state handler error:', error);
+            handleMusicVoiceState(
+                client,
+                oldState,
+                newState
+            ).catch((error) => {
+                logger.error(
+                    'Music voice state handler error:',
+                    error
+                );
             });
         }
 
-        // 3. Join-to-Create temporary channel management
+        // 3. Join-to-Create temporary-channel management.
         cleanupCooldownEntries();
 
         try {
-            const config = await getJoinToCreateConfig(client, guildId);
+            const config = await getJoinToCreateConfig(
+                client,
+                guildId
+            );
 
-            if (!config?.enabled || !Array.isArray(config.triggerChannels) || config.triggerChannels.length === 0) {
+            if (
+                !config?.enabled ||
+                !Array.isArray(config.triggerChannels) ||
+                config.triggerChannels.length === 0
+            ) {
                 return;
             }
 
             if (!oldState.channel && newState.channel) {
-                await handleVoiceJoin(client, newState, config);
+                await handleVoiceJoin(
+                    client,
+                    newState,
+                    config
+                );
             }
 
             if (oldState.channel && !newState.channel) {
-                await handleVoiceLeave(client, oldState, config);
+                await handleVoiceLeave(
+                    client,
+                    oldState,
+                    config
+                );
             }
 
-            if (oldState.channel && newState.channel && oldState.channel.id !== newState.channel.id) {
-                await handleVoiceMove(client, oldState, newState, config);
+            if (
+                oldState.channel &&
+                newState.channel &&
+                oldState.channel.id !== newState.channel.id
+            ) {
+                await handleVoiceMove(
+                    client,
+                    oldState,
+                    newState,
+                    config
+                );
             }
         } catch (error) {
-            logger.error(`Error in voiceStateUpdate for guild ${guildId}:`, error);
+            logger.error(
+                `Error in voiceStateUpdate for guild ${guildId}:`,
+                error
+            );
         }
 
         async function handleVoiceJoin(client, state, config) {
@@ -123,29 +214,51 @@ export default {
             }
 
             const now = Date.now();
+
             if (channelCreationCooldown.has(cooldownKey)) {
-                const lastCreation = channelCreationCooldown.get(cooldownKey);
-                if (now - lastCreation < VOICE_CREATE_COOLDOWN_MS) {
-                    logger.warn(`User ${joinMember.id} is on cooldown for channel creation`);
+                const lastCreation =
+                    channelCreationCooldown.get(cooldownKey);
+
+                if (
+                    now - lastCreation <
+                    VOICE_CREATE_COOLDOWN_MS
+                ) {
+                    logger.warn(
+                        `User ${joinMember.id} is on cooldown for channel creation`
+                    );
                     return;
                 }
             }
 
-            const existingTempChannel = Object.keys(config.temporaryChannels || {}).find(
-                (tempChannelId) => {
-                    const tempInfo = config.temporaryChannels[tempChannelId];
-                    return tempInfo && tempInfo.ownerId === joinMember.id;
-                }
-            );
+            const existingTempChannel = Object.keys(
+                config.temporaryChannels || {}
+            ).find((tempChannelId) => {
+                const tempInfo =
+                    config.temporaryChannels[tempChannelId];
+
+                return (
+                    tempInfo &&
+                    tempInfo.ownerId === joinMember.id
+                );
+            });
 
             if (existingTempChannel) {
-                const tempChannel = state.guild.channels.cache.get(existingTempChannel);
+                const tempChannel =
+                    state.guild.channels.cache.get(
+                        existingTempChannel
+                    );
+
                 if (tempChannel) {
                     try {
-                        await joinMember.voice.setChannel(tempChannel);
+                        await joinMember.voice.setChannel(
+                            tempChannel
+                        );
                         return;
                     } catch (error) {
-                        logger.warn(`Failed to move user ${joinMember.id} to existing channel ${existingTempChannel}:`, error);
+                        logger.warn(
+                            `Failed to move user ${joinMember.id} to existing channel ${existingTempChannel}:`,
+                            error
+                        );
                     }
                 }
             }
@@ -157,210 +270,436 @@ export default {
             channelCreationCooldown.set(cooldownKey, now);
             trimCooldownMapIfNeeded();
 
-            await createTemporaryChannel(client, state, config);
+            await createTemporaryChannel(
+                client,
+                state,
+                config
+            );
         }
 
         async function handleVoiceLeave(client, state, config) {
-            const { channel, member: leaveMember } = state;
+            const {
+                channel,
+                member: leaveMember
+            } = state;
 
-            const tempChannelInfo = await getTemporaryChannelInfo(client, state.guild.id, channel.id);
-            if (!tempChannelInfo) {
-                return;
-            }
+            const tempChannelInfo =
+                await getTemporaryChannelInfo(
+                    client,
+                    state.guild.id,
+                    channel.id
+                );
+
+            if (!tempChannelInfo) return;
 
             if (channel.members.size === 0) {
-                await deleteTemporaryChannel(client, channel, state.guild.id);
-            } else if (tempChannelInfo.ownerId === leaveMember.id) {
+                await deleteTemporaryChannel(
+                    client,
+                    channel,
+                    state.guild.id
+                );
+            } else if (
+                tempChannelInfo.ownerId === leaveMember.id
+            ) {
                 const nextMember = channel.members.first();
+
                 if (nextMember) {
-                    await transferChannelOwnership(client, channel, state.guild.id, nextMember.id);
+                    await transferChannelOwnership(
+                        client,
+                        channel,
+                        state.guild.id,
+                        nextMember.id
+                    );
                 }
             }
         }
 
-        async function handleVoiceMove(client, oldState, newState, config) {
+        async function handleVoiceMove(
+            client,
+            oldState,
+            newState,
+            config
+        ) {
             if (oldState.channel) {
-                const tempChannelInfo = await getTemporaryChannelInfo(client, oldState.guild.id, oldState.channel.id);
+                const tempChannelInfo =
+                    await getTemporaryChannelInfo(
+                        client,
+                        oldState.guild.id,
+                        oldState.channel.id
+                    );
 
                 if (tempChannelInfo) {
                     if (oldState.channel.members.size === 0) {
-                        await deleteTemporaryChannel(client, oldState.channel, oldState.guild.id);
-                    } else if (tempChannelInfo.ownerId === oldState.member.id) {
-                        const nextMember = oldState.channel.members.first();
+                        await deleteTemporaryChannel(
+                            client,
+                            oldState.channel,
+                            oldState.guild.id
+                        );
+                    } else if (
+                        tempChannelInfo.ownerId ===
+                        oldState.member.id
+                    ) {
+                        const nextMember =
+                            oldState.channel.members.first();
+
                         if (nextMember) {
-                            await transferChannelOwnership(client, oldState.channel, oldState.guild.id, nextMember.id);
+                            await transferChannelOwnership(
+                                client,
+                                oldState.channel,
+                                oldState.guild.id,
+                                nextMember.id
+                            );
                         }
                     }
                 }
             }
 
             if (
-                config.triggerChannels.includes(newState.channel.id) &&
-                !config.triggerChannels.includes(oldState.channel?.id)
+                config.triggerChannels.includes(
+                    newState.channel.id
+                ) &&
+                !config.triggerChannels.includes(
+                    oldState.channel?.id
+                )
             ) {
-                await handleVoiceJoin(client, newState, config);
+                await handleVoiceJoin(
+                    client,
+                    newState,
+                    config
+                );
             }
         }
 
-        async function createTemporaryChannel(client, state, config) {
-            const { channel: triggerChannel, member: createMember, guild: targetGuild } = state;
+        async function createTemporaryChannel(
+            client,
+            state,
+            config
+        ) {
+            const {
+                channel: triggerChannel,
+                member: createMember,
+                guild: targetGuild
+            } = state;
 
             try {
                 const me = targetGuild.members.me;
+
                 if (!me) {
-                    logger.warn(`Bot member cache unavailable while creating temporary channel in guild ${targetGuild.id}`);
+                    logger.warn(
+                        `Bot member cache unavailable while creating temporary channel in guild ${targetGuild.id}`
+                    );
+
                     channelCreationCooldown.delete(cooldownKey);
                     return;
                 }
 
-                const triggerPermissions = triggerChannel.permissionsFor(me);
-                if (!triggerPermissions?.has([PermissionFlagsBits.ManageChannels, PermissionFlagsBits.MoveMembers, PermissionFlagsBits.Connect])) {
-                    logger.warn(`Missing required permissions for temporary channel creation in guild ${targetGuild.id} (trigger channel ${triggerChannel.id})`);
+                const triggerPermissions =
+                    triggerChannel.permissionsFor(me);
+
+                if (
+                    !triggerPermissions?.has([
+                        PermissionFlagsBits.ManageChannels,
+                        PermissionFlagsBits.MoveMembers,
+                        PermissionFlagsBits.Connect
+                    ])
+                ) {
+                    logger.warn(
+                        `Missing required permissions for temporary channel creation in guild ${targetGuild.id} (trigger channel ${triggerChannel.id})`
+                    );
+
                     channelCreationCooldown.delete(cooldownKey);
                     return;
                 }
 
-                const channelOptions = config.channelOptions?.[triggerChannel.id] || {};
-                const nameTemplate = channelOptions.nameTemplate || config.channelNameTemplate || "{username}'s Room";
+                const channelOptions =
+                    config.channelOptions?.[triggerChannel.id] || {};
 
-                let userLimit = channelOptions.userLimit ?? config.userLimit ?? 0;
-                const bitrate = clampVoiceBitrate(channelOptions.bitrate ?? config.bitrate ?? DEFAULT_VOICE_BITRATE);
-                userLimit = Math.max(0, Math.min(99, userLimit || 0));
+                const nameTemplate =
+                    channelOptions.nameTemplate ||
+                    config.channelNameTemplate ||
+                    "{username}'s Room";
 
-                logger.info(`Creating temporary channel for user ${createMember.id} with user limit: ${userLimit}`);
+                let userLimit =
+                    channelOptions.userLimit ??
+                    config.userLimit ??
+                    0;
 
-                const existingChannels = targetGuild.channels.cache.filter(
-                    (c) => c.parentId === triggerChannel.parentId && c.name.startsWith(triggerChannel.name)
-                ).size;
+                const bitrate = clampVoiceBitrate(
+                    channelOptions.bitrate ??
+                    config.bitrate ??
+                    DEFAULT_VOICE_BITRATE
+                );
+
+                userLimit = Math.max(
+                    0,
+                    Math.min(99, userLimit || 0)
+                );
+
+                logger.info(
+                    `Creating temporary channel for user ${createMember.id} with user limit: ${userLimit}`
+                );
+
+                const existingChannels =
+                    targetGuild.channels.cache.filter(
+                        (c) =>
+                            c.parentId === triggerChannel.parentId &&
+                            c.name.startsWith(triggerChannel.name)
+                    ).size;
 
                 let finalName;
-                if (nameTemplate.includes('{username}') || nameTemplate.includes('{displayName}')) {
-                    finalName = formatChannelName(nameTemplate, {
-                        username: createMember.user.username,
-                        userTag: createMember.user.tag,
-                        displayName: createMember.displayName,
-                        guildName: targetGuild.name,
-                        channelName: triggerChannel.name
-                    });
+
+                if (
+                    nameTemplate.includes('{username}') ||
+                    nameTemplate.includes('{displayName}')
+                ) {
+                    finalName = formatChannelName(
+                        nameTemplate,
+                        {
+                            username: createMember.user.username,
+                            userTag: createMember.user.tag,
+                            displayName: createMember.displayName,
+                            guildName: targetGuild.name,
+                            channelName: triggerChannel.name
+                        }
+                    );
                 } else {
-                    finalName = `${triggerChannel.name} ${existingChannels + 1}`;
+                    finalName =
+                        `${triggerChannel.name} ${existingChannels + 1}`;
                 }
 
-                const channelName = sanitizeVoiceChannelName(finalName);
+                const channelName =
+                    sanitizeVoiceChannelName(finalName);
 
-                if (!createMember.voice?.channel || createMember.voice.channel.id !== triggerChannel.id) {
-                    logger.debug(`Member ${createMember.id} no longer in trigger channel ${triggerChannel.id}, aborting temporary channel creation`);
+                if (
+                    !createMember.voice?.channel ||
+                    createMember.voice.channel.id !== triggerChannel.id
+                ) {
+                    logger.debug(
+                        `Member ${createMember.id} no longer in trigger channel ${triggerChannel.id}, aborting temporary channel creation`
+                    );
+
                     channelCreationCooldown.delete(cooldownKey);
                     return;
                 }
 
-                const tempChannel = await targetGuild.channels.create({
-                    name: channelName,
-                    type: ChannelType.GuildVoice,
-                    parent: triggerChannel.parentId,
-                    userLimit: userLimit === 0 ? undefined : userLimit,
-                    bitrate,
-                    permissionOverwrites: [
-                        {
-                            id: createMember.id,
-                            allow: ['Connect', 'Speak', 'PrioritySpeaker', 'MoveMembers']
-                        },
-                        {
-                            id: targetGuild.id,
-                            allow: ['Connect', 'Speak']
-                        }
-                    ]
-                });
+                const tempChannel =
+                    await targetGuild.channels.create({
+                        name: channelName,
+                        type: ChannelType.GuildVoice,
+                        parent: triggerChannel.parentId,
+                        userLimit:
+                            userLimit === 0
+                                ? undefined
+                                : userLimit,
+                        bitrate,
+                        permissionOverwrites: [
+                            {
+                                id: createMember.id,
+                                allow: [
+                                    'Connect',
+                                    'Speak',
+                                    'PrioritySpeaker',
+                                    'MoveMembers'
+                                ]
+                            },
+                            {
+                                id: targetGuild.id,
+                                allow: [
+                                    'Connect',
+                                    'Speak'
+                                ]
+                            }
+                        ]
+                    });
 
-                await registerTemporaryChannel(client, targetGuild.id, tempChannel.id, createMember.id, triggerChannel.id);
+                await registerTemporaryChannel(
+                    client,
+                    targetGuild.id,
+                    tempChannel.id,
+                    createMember.id,
+                    triggerChannel.id
+                );
 
-                if (createMember.voice?.channel?.id === triggerChannel.id) {
-                    await createMember.voice.setChannel(tempChannel);
+                if (
+                    createMember.voice?.channel?.id === triggerChannel.id
+                ) {
+                    await createMember.voice.setChannel(
+                        tempChannel
+                    );
                 } else {
-                    logger.debug(`Skipped moving ${createMember.id} to temporary channel ${tempChannel.id} because voice state changed`);
+                    logger.debug(
+                        `Skipped moving ${createMember.id} to temporary channel ${tempChannel.id} because voice state changed`
+                    );
                 }
 
-                logger.info(`Created temporary voice channel ${tempChannel.name} (${tempChannel.id}) for user ${createMember.user.tag} in guild ${targetGuild.name} with user limit ${userLimit}`);
+                logger.info(
+                    `Created temporary voice channel ${tempChannel.name} (${tempChannel.id}) for user ${createMember.user.tag} in guild ${targetGuild.name} with user limit ${userLimit}`
+                );
             } catch (error) {
-                logger.error(`Failed to create temporary channel for user ${createMember.user.tag} in guild ${targetGuild.name}:`, error);
+                logger.error(
+                    `Failed to create temporary channel for user ${createMember.user.tag} in guild ${targetGuild.name}:`,
+                    error
+                );
+
                 channelCreationCooldown.delete(cooldownKey);
 
                 try {
                     await createMember.send({
-                        content: '❌ Failed to create your temporary voice channel. Please contact a server administrator.'
+                        content:
+                            '❌ Failed to create your temporary voice channel. Please contact a server administrator.'
                     });
                 } catch (dmError) {
-                    logger.debug(`Unable to send temporary channel failure DM to user ${createMember.id}:`, dmError);
+                    logger.debug(
+                        `Unable to send temporary channel failure DM to user ${createMember.id}:`,
+                        dmError
+                    );
                 }
             }
         }
 
-        async function deleteTemporaryChannel(client, channel, guildId) {
+        async function deleteTemporaryChannel(
+            client,
+            channel,
+            guildId
+        ) {
             try {
-                await unregisterTemporaryChannel(client, guildId, channel.id);
-                await channel.delete('Temporary voice channel - empty');
-                logger.info(`Deleted temporary voice channel ${channel.name} (${channel.id}) in guild ${channel.guild.name}`);
+                await unregisterTemporaryChannel(
+                    client,
+                    guildId,
+                    channel.id
+                );
+
+                await channel.delete(
+                    'Temporary voice channel - empty'
+                );
+
+                logger.info(
+                    `Deleted temporary voice channel ${channel.name} (${channel.id}) in guild ${channel.guild.name}`
+                );
             } catch (error) {
-                logger.error(`Failed to delete temporary channel ${channel.id}:`, error);
+                logger.error(
+                    `Failed to delete temporary channel ${channel.id}:`,
+                    error
+                );
             }
         }
 
-        async function transferChannelOwnership(client, channel, guildId, newOwnerId) {
+        async function transferChannelOwnership(
+            client,
+            channel,
+            guildId,
+            newOwnerId
+        ) {
             try {
-                const config = await getJoinToCreateConfig(client, guildId);
-                const tempChannelInfo = config.temporaryChannels?.[channel.id];
+                const config = await getJoinToCreateConfig(
+                    client,
+                    guildId
+                );
+
+                const tempChannelInfo =
+                    config.temporaryChannels?.[channel.id];
+
                 if (!tempChannelInfo) return;
 
-                config.temporaryChannels[channel.id].ownerId = newOwnerId;
-                await client.db.set(`guild:${guildId}:jointocreate`, config);
+                config.temporaryChannels[channel.id].ownerId =
+                    newOwnerId;
 
-                const newOwner = await channel.guild.members.fetch(newOwnerId);
+                await client.db.set(
+                    `guild:${guildId}:jointocreate`,
+                    config
+                );
+
+                const newOwner =
+                    await channel.guild.members.fetch(newOwnerId);
+
                 if (newOwner) {
-                    const channelOptions = config.channelOptions?.[tempChannelInfo.triggerChannelId] || {};
-                    const nameTemplate = channelOptions.nameTemplate || config.channelNameTemplate;
+                    const channelOptions =
+                        config.channelOptions?.[
+                            tempChannelInfo.triggerChannelId
+                        ] || {};
 
-                    const newChannelName = sanitizeVoiceChannelName(
-                        formatChannelName(nameTemplate, {
-                            username: newOwner.user.username,
-                            userTag: newOwner.user.tag,
-                            displayName: newOwner.displayName,
-                            guildName: channel.guild.name,
-                            channelName: channel.guild.channels.cache.get(tempChannelInfo.triggerChannelId)?.name || 'Voice Channel'
-                        })
-                    );
+                    const nameTemplate =
+                        channelOptions.nameTemplate ||
+                        config.channelNameTemplate;
+
+                    const newChannelName =
+                        sanitizeVoiceChannelName(
+                            formatChannelName(nameTemplate, {
+                                username: newOwner.user.username,
+                                userTag: newOwner.user.tag,
+                                displayName: newOwner.displayName,
+                                guildName: channel.guild.name,
+                                channelName:
+                                    channel.guild.channels.cache.get(
+                                        tempChannelInfo.triggerChannelId
+                                    )?.name || 'Voice Channel'
+                            })
+                        );
 
                     await channel.setName(newChannelName);
                 }
 
-                logger.info(`Transferred ownership of temporary channel ${channel.id} to user ${newOwnerId}`);
+                logger.info(
+                    `Transferred ownership of temporary channel ${channel.id} to user ${newOwnerId}`
+                );
             } catch (error) {
-                logger.error(`Failed to transfer ownership of channel ${channel.id}:`, error);
+                logger.error(
+                    `Failed to transfer ownership of channel ${channel.id}:`,
+                    error
+                );
             }
         }
     }
 };
 
-export function startVoiceXpSweeper(client, intervalMs = 60_000) {
+export function startVoiceXpSweeper(
+    client,
+    intervalMs = 60_000
+) {
     const timer = setInterval(async () => {
         const nowMs = Date.now();
         const sessions = getActiveVoiceSessions();
+
         for (const session of sessions) {
-            const guild = client.guilds.cache.get(session.guildId);
+            const guild = client.guilds.cache.get(
+                session.guildId
+            );
+
             if (!guild) continue;
-            const channel = guild.channels.cache.get(session.channelId);
+
+            const channel = guild.channels.cache.get(
+                session.channelId
+            );
+
             if (!channel) continue;
-            await settleVoiceXpSession(client, session, guild, channel, nowMs).catch((err) => {
-                logger.debug('[voiceXpSweeper] settle failed:', err?.message || err);
+
+            await settleVoiceXpSession(
+                client,
+                session,
+                guild,
+                channel,
+                nowMs
+            ).catch((error) => {
+                logger.debug(
+                    '[voiceXpSweeper] settle failed:',
+                    error?.message || error
+                );
             });
         }
     }, intervalMs);
 
-    if (typeof timer.unref === 'function') timer.unref();
+    if (typeof timer.unref === 'function') {
+        timer.unref();
+    }
+
     return timer;
 }
 
 function sanitizeVoiceChannelName(inputName) {
-    const safeName = sanitizeInput(String(inputName || ''), MAX_CHANNEL_NAME_LENGTH)
+    const safeName = sanitizeInput(
+        String(inputName || ''),
+        MAX_CHANNEL_NAME_LENGTH
+    )
         .replace(/[\r\n\t]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
@@ -370,15 +709,20 @@ function sanitizeVoiceChannelName(inputName) {
 
 function clampVoiceBitrate(value) {
     const parsed = Number(value);
+
     if (!Number.isFinite(parsed)) {
         return DEFAULT_VOICE_BITRATE;
     }
 
-    return Math.max(MIN_VOICE_BITRATE, Math.min(MAX_VOICE_BITRATE, Math.floor(parsed)));
+    return Math.max(
+        MIN_VOICE_BITRATE,
+        Math.min(MAX_VOICE_BITRATE, Math.floor(parsed))
+    );
 }
 
 function cleanupCooldownEntries() {
     const now = Date.now();
+
     for (const [key, timestamp] of channelCreationCooldown.entries()) {
         if (now - timestamp >= VOICE_CREATE_COOLDOWN_MS) {
             channelCreationCooldown.delete(key);
@@ -391,8 +735,12 @@ function trimCooldownMapIfNeeded() {
         return;
     }
 
-    const entries = [...channelCreationCooldown.entries()].sort((a, b) => a[1] - b[1]);
-    const removeCount = channelCreationCooldown.size - MAX_TRACKED_COOLDOWNS;
+    const entries = [...channelCreationCooldown.entries()]
+        .sort((a, b) => a[1] - b[1]);
+
+    const removeCount =
+        channelCreationCooldown.size - MAX_TRACKED_COOLDOWNS;
+
     for (let index = 0; index < removeCount; index += 1) {
         channelCreationCooldown.delete(entries[index][0]);
     }
