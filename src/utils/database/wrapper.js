@@ -1,7 +1,10 @@
+
 import { pgDb } from '../postgresDatabase.js';
 import { MemoryStorage } from '../memoryStorage.js';
 import { logger } from '../logger.js';
 import { validateGuildConfigOrThrow } from '../schemas.js';
+import { getUserLevelKey } from './keys.js';
+import { Mutex } from '../mutex.js';
 
 class DatabaseWrapper {
     constructor() {
@@ -21,25 +24,35 @@ class DatabaseWrapper {
         try {
             logger.info('Attempting to connect to PostgreSQL...');
             const pgConnected = await pgDb.connect();
+
             if (pgConnected) {
                 this.db = pgDb;
                 this.connectionType = 'postgresql';
                 this.degradedReason = null;
-                logger.info('✅ PostgreSQL Database initialized - using persistent database');
+
+                logger.info(
+                    '✅ PostgreSQL Database initialized - using persistent database'
+                );
+
                 this.initialized = true;
                 return;
             }
 
             const pgFailure = pgDb.getLastFailure?.();
+
             if (pgFailure?.reason === 'SCHEMA_VERSION_MISMATCH') {
                 const schemaError = new Error(
-                    `Schema version mismatch detected (${pgFailure.message}). Run migrations before startup.`,
+                    `Schema version mismatch detected (${pgFailure.message}). Run migrations before startup.`
                 );
+
                 schemaError.code = 'SCHEMA_VERSION_MISMATCH';
                 throw schemaError;
             }
         } catch (error) {
-            logger.warn('PostgreSQL connection failed:', error.message);
+            logger.warn(
+                'PostgreSQL connection failed:',
+                error.message
+            );
 
             if (error.code === 'SCHEMA_VERSION_MISMATCH') {
                 throw error;
@@ -50,8 +63,15 @@ class DatabaseWrapper {
         this.useFallback = true;
         this.connectionType = 'memory';
         this.degradedReason = 'POSTGRES_UNAVAILABLE';
-        logger.warn('⚠️ DATABASE DEGRADED MODE ENABLED - Using in-memory storage (data will be lost on restart)');
-        logger.warn('⚠️ Please check PostgreSQL connection and restart the bot when fixed');
+
+        logger.warn(
+            '⚠️ DATABASE DEGRADED MODE ENABLED - Using in-memory storage (data will be lost on restart)'
+        );
+
+        logger.warn(
+            '⚠️ Please check PostgreSQL connection and restart the bot when fixed'
+        );
+
         this.initialized = true;
         this.degradedModeWarningShown = true;
     }
@@ -61,8 +81,12 @@ class DatabaseWrapper {
             logger.debug(`[DEGRADED] Writing to memory: ${key}`);
         }
 
-        if (typeof key === 'string' && /^guild:[^:]+:config$/.test(key)) {
+        if (
+            typeof key === 'string' &&
+            /^guild:[^:]+:config$/.test(key)
+        ) {
             const guildId = key.split(':')[1];
+
             validateGuildConfigOrThrow(value, {
                 guildId,
                 errorCode: 'VALIDATION_FAILED',
@@ -80,6 +104,7 @@ class DatabaseWrapper {
         if (this.useFallback) {
             logger.debug(`[DEGRADED] Deleting from memory: ${key}`);
         }
+
         return this.db.delete(key);
     }
 
@@ -91,6 +116,7 @@ class DatabaseWrapper {
         if (this.db.exists) {
             return this.db.exists(key);
         }
+
         const value = await this.db.get(key);
         return value !== null;
     }
@@ -99,12 +125,16 @@ class DatabaseWrapper {
         if (this.useFallback) {
             logger.debug(`[DEGRADED] Incrementing in memory: ${key}`);
         }
+
         if (this.db.increment) {
             return this.db.increment(key, amount);
         }
+
         const current = await this.db.get(key, 0);
         const newValue = current + amount;
+
         await this.db.set(key, newValue);
+
         return newValue;
     }
 
@@ -112,13 +142,73 @@ class DatabaseWrapper {
         if (this.useFallback) {
             logger.debug(`[DEGRADED] Decrementing in memory: ${key}`);
         }
+
         if (this.db.decrement) {
             return this.db.decrement(key, amount);
         }
+
         const current = await this.db.get(key, 0);
         const newValue = current - amount;
+
         await this.db.set(key, newValue);
+
         return newValue;
+    }
+
+    /**
+     * Atomically mutate one member's leveling record.
+     * PostgreSQL delegates to a row-locked transaction; memory fallback
+     * serializes updates in this process.
+     */
+    async mutateUserLevelData(guildId, userId, updater) {
+        if (
+            !guildId ||
+            !userId ||
+            typeof updater !== 'function'
+        ) {
+            throw new TypeError(
+                'guildId, userId, and updater are required.'
+            );
+        }
+
+        if (
+            typeof this.db?.mutateUserLevelData === 'function'
+        ) {
+            return this.db.mutateUserLevelData(
+                guildId,
+                userId,
+                updater
+            );
+        }
+
+        const key = getUserLevelKey(guildId, userId);
+
+        return Mutex.runExclusive(
+            `leveling-db:${guildId}:${userId}`,
+            async () => {
+                const current = await this.db.get(key, {
+                    xp: 0,
+                    level: 0,
+                    totalXp: 0,
+                    weeklyXp: 0,
+                    monthlyXp: 0,
+                    lastMessage: 0,
+                    rank: 0,
+                });
+
+                const updated = await updater({ ...current });
+
+                if (!updated || typeof updated !== 'object') {
+                    throw new TypeError(
+                        'Level updater must return an object.'
+                    );
+                }
+
+                await this.db.set(key, updated);
+
+                return updated;
+            }
+        );
     }
 
     isDegraded() {
@@ -148,12 +238,20 @@ export const db = new DatabaseWrapper();
 
 export async function initializeDatabase() {
     try {
-        logger.info('Initializing Database (PostgreSQL > Memory fallback)...');
+        logger.info(
+            'Initializing Database (PostgreSQL > Memory fallback)...'
+        );
+
         await db.initialize();
+
         logger.info('✅ Database initialized');
+
         return { db };
     } catch (error) {
-        logger.error('❌ Database Initialization Error:', error);
+        logger.error(
+            '❌ Database Initialization Error:',
+            error
+        );
 
         if (error.code === 'SCHEMA_VERSION_MISMATCH') {
             throw error;
@@ -168,7 +266,11 @@ export async function getFromDb(key, defaultValue = null) {
         const value = await db.get(key);
         return value === null ? defaultValue : value;
     } catch (error) {
-        logger.error(`Error getting value for key ${key}:`, error);
+        logger.error(
+            `Error getting value for key ${key}:`,
+            error
+        );
+
         return defaultValue;
     }
 }
@@ -178,7 +280,11 @@ export async function setInDb(key, value, ttl = null) {
         await db.set(key, value, ttl);
         return true;
     } catch (error) {
-        logger.error(`Error setting value for key ${key}:`, error);
+        logger.error(
+            `Error setting value for key ${key}:`,
+            error
+        );
+
         return false;
     }
 }
@@ -188,7 +294,11 @@ export async function deleteFromDb(key) {
         await db.delete(key);
         return true;
     } catch (error) {
-        logger.error(`Error deleting key ${key}:`, error);
+        logger.error(
+            `Error deleting key ${key}:`,
+            error
+        );
+
         return false;
     }
 }
