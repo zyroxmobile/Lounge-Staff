@@ -1,3 +1,4 @@
+
 import {
   SlashCommandBuilder,
   EmbedBuilder,
@@ -11,22 +12,41 @@ import {
   TextInputStyle,
   MessageFlags,
 } from 'discord.js';
+
 import { logger } from '../../utils/logger.js';
-import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
-import { getLevelingConfig, getXpToNextLevel } from '../../services/leveling/leveling.js';
-import { getWeeklyXpCountdown, getMonthlyXpCountdown } from '../../services/leveling/xpSystem.js';
+import {
+  TitanBotError,
+  ErrorTypes,
+} from '../../utils/errorHandler.js';
+
+import {
+  getLevelingConfig,
+  getXpToNextLevel,
+} from '../../services/leveling/leveling.js';
+
+import {
+  getWeeklyXpCountdown,
+  getMonthlyXpCountdown,
+} from '../../services/leveling/xpSystem.js';
+
 import {
   LEADERBOARD_MODES,
   getLeaderboardView,
   getCachedPageCard,
   setCachedPageCard,
 } from '../../services/leveling/leaderboardCache.js';
-import { generateLeaderboardCardAttachment } from '../../utils/levelingCard.js';
-import { InteractionHelper } from '../../utils/interactionHelper.js';
+
+import {
+  generateLeaderboardCardAttachment,
+} from '../../utils/levelingCard.js';
+
+import {
+  InteractionHelper,
+} from '../../utils/interactionHelper.js';
 
 const EMERALD_COLOR = '#2ECC71';
 const PAGE_SIZE = 10;
-const MAX_SELECT_OPTIONS = 25; // Discord's limit for one select menu
+const MAX_SELECT_OPTIONS = 25;
 const COLLECTOR_TIME_MS = 15 * 60 * 1000;
 
 const MODE_META = {
@@ -35,11 +55,13 @@ const MODE_META = {
     subtitle: 'Top Members by Overall XP',
     description: 'All-time XP earned in the server',
   },
+
   weekly: {
     label: 'XP This Week',
     subtitle: 'Top Members by Weekly XP',
     description: 'Most XP gained this week',
   },
+
   monthly: {
     label: 'XP This Month',
     subtitle: 'Top Members by Monthly XP',
@@ -49,31 +71,58 @@ const MODE_META = {
 
 function compact(num) {
   const n = Number(num) || 0;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`;
-  if (n >= 10_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K`;
+
+  if (n >= 1_000_000) {
+    return `${(n / 1_000_000)
+      .toFixed(1)
+      .replace(/\.0$/, '')}M`;
+  }
+
+  if (n >= 10_000) {
+    return `${(n / 1_000)
+      .toFixed(1)
+      .replace(/\.0$/, '')}K`;
+  }
+
   return n.toLocaleString('en-US');
 }
 
-/**
- * Resolve the Discord users for one page: cache first, then ONE batched member request,
- * then (for people who left the server) the user cache / REST, all in parallel.
- */
 async function resolveUsers(client, guild, userIds) {
   const result = new Map();
   const missing = [];
 
   for (const id of userIds) {
     const member = guild.members.cache.get(id);
-    if (member) result.set(id, { member, user: member.user });
-    else missing.push(id);
+
+    if (member) {
+      result.set(id, {
+        member,
+        user: member.user,
+      });
+    } else {
+      missing.push(id);
+    }
   }
 
   if (missing.length > 0) {
-    const fetched = await guild.members.fetch({ user: missing, time: 4000 }).catch(() => null);
+    const fetched = await guild.members
+      .fetch({
+        user: missing,
+        time: 4000,
+      })
+      .catch(() => null);
+
     for (const id of [...missing]) {
-      const member = fetched?.get?.(id) || guild.members.cache.get(id);
+      const member =
+        fetched?.get?.(id) ||
+        guild.members.cache.get(id);
+
       if (member) {
-        result.set(id, { member, user: member.user });
+        result.set(id, {
+          member,
+          user: member.user,
+        });
+
         missing.splice(missing.indexOf(id), 1);
       }
     }
@@ -81,10 +130,17 @@ async function resolveUsers(client, guild, userIds) {
 
   await Promise.all(
     missing.map(async (id) => {
-      const user = client.users.cache.get(id) || (await client.users.fetch(id).catch(() => null));
+      const user =
+        client.users.cache.get(id) ||
+        await client.users.fetch(id).catch(() => null);
+
       result.set(id, {
         member: null,
-        user: user || { id, username: `member_${id.slice(-4)}`, displayAvatarURL: () => null },
+        user: user || {
+          id,
+          username: `member_${id.slice(-4)}`,
+          displayAvatarURL: () => null,
+        },
       });
     })
   );
@@ -92,7 +148,13 @@ async function resolveUsers(client, guild, userIds) {
   return result;
 }
 
-function buildComponents(page, totalPages, total, mode, disabled = false) {
+function buildComponents(
+  page,
+  totalPages,
+  total,
+  mode,
+  disabled = false
+) {
   const modeMenu = new StringSelectMenuBuilder()
     .setCustomId('lb_mode_select')
     .setPlaceholder(`View: ${MODE_META[mode].label}`)
@@ -106,18 +168,38 @@ function buildComponents(page, totalPages, total, mode, disabled = false) {
       }))
     );
 
-  const rows = [new ActionRowBuilder().addComponents(modeMenu)];
+  const rows = [
+    new ActionRowBuilder().addComponents(modeMenu),
+  ];
 
   if (totalPages > 1) {
-    // Discord allows 25 options per menu, so for huge leaderboards show a window of pages around the current one
-    // (the "Page x/y" button below opens a box where any page number can be typed).
-    const windowSize = Math.min(totalPages, MAX_SELECT_OPTIONS);
-    const windowStart = Math.max(0, Math.min(page - Math.floor(windowSize / 2), totalPages - windowSize));
+    const windowSize = Math.min(
+      totalPages,
+      MAX_SELECT_OPTIONS
+    );
+
+    const windowStart = Math.max(
+      0,
+      Math.min(
+        page - Math.floor(windowSize / 2),
+        totalPages - windowSize
+      )
+    );
+
     const options = [];
-    for (let p = windowStart; p < windowStart + windowSize; p++) {
+
+    for (
+      let p = windowStart;
+      p < windowStart + windowSize;
+      p++
+    ) {
       options.push({
         label: `Page ${p + 1}`,
-        description: `Ranks ${p * PAGE_SIZE + 1}-${Math.min(total, (p + 1) * PAGE_SIZE)}`,
+        description:
+          `Ranks ${p * PAGE_SIZE + 1}-${Math.min(
+            total,
+            (p + 1) * PAGE_SIZE
+          )}`,
         value: String(p),
         default: p === page,
       });
@@ -127,7 +209,9 @@ function buildComponents(page, totalPages, total, mode, disabled = false) {
       new ActionRowBuilder().addComponents(
         new StringSelectMenuBuilder()
           .setCustomId('lb_page_select')
-          .setPlaceholder(`Jump to a page (currently ${page + 1} of ${totalPages})`)
+          .setPlaceholder(
+            `Jump to a page (currently ${page + 1} of ${totalPages})`
+          )
           .setDisabled(disabled)
           .addOptions(options)
       )
@@ -141,25 +225,52 @@ function buildComponents(page, totalPages, total, mode, disabled = false) {
         .setLabel('Previous')
         .setStyle(ButtonStyle.Secondary)
         .setDisabled(disabled || page <= 0),
+
       new ButtonBuilder()
         .setCustomId('lb_jump')
         .setLabel(`Page ${page + 1}/${totalPages}`)
         .setStyle(ButtonStyle.Primary)
         .setDisabled(disabled || totalPages <= 1),
+
       new ButtonBuilder()
         .setCustomId('lb_next')
         .setLabel('Next')
         .setStyle(ButtonStyle.Secondary)
-        .setDisabled(disabled || page >= totalPages - 1)
+        .setDisabled(
+          disabled || page >= totalPages - 1
+        )
     )
   );
 
   return rows;
 }
 
-async function renderPage({ client, guild, mode, slice, start, rangeEnd, page, totalPages, topValue }) {
+async function renderPage({
+  client,
+  guild,
+  mode,
+  slice,
+  start,
+  rangeEnd,
+  page,
+  totalPages,
+  topValue,
+}) {
   const meta = MODE_META[mode];
-  const users = await resolveUsers(client, guild, slice.map((e) => e.userId));
+
+  const levelingConfig = await getLevelingConfig(
+    client,
+    guild.id
+  );
+
+  const curveConfig =
+    levelingConfig?.curveConfig || {};
+
+  const users = await resolveUsers(
+    client,
+    guild,
+    slice.map((entry) => entry.userId)
+  );
 
   const cardEntries = slice.map((entry) => {
     const { member, user } = users.get(entry.userId);
@@ -167,24 +278,64 @@ async function renderPage({ client, guild, mode, slice, start, rangeEnd, page, t
     let primary;
     let secondary;
     let barPct;
+
     if (mode === 'total') {
-      // Same numbers as /rank: the bar is progress through the member's CURRENT level.
-      const needed = getXpToNextLevel(entry.level);
-      barPct = Math.max(0, Math.min(100, Math.floor((entry.xp / needed) * 100)));
-      primary = `LVL ${entry.level}  |  ${compact(entry.totalXp)} total`;
-      secondary = `${compact(entry.xp)} / ${compact(needed)} XP (${barPct}%)`;
+      const atCap =
+        Number.isFinite(Number(curveConfig.maxLevel)) &&
+        entry.level >= Number(curveConfig.maxLevel);
+
+      const needed = atCap
+        ? 0
+        : getXpToNextLevel(
+            entry.level,
+            curveConfig
+          );
+
+      barPct = atCap
+        ? 100
+        : Math.max(
+            0,
+            Math.min(
+              100,
+              Math.floor(
+                (
+                  entry.xp /
+                  Math.max(1, needed)
+                ) * 100
+              )
+            )
+          );
+
+      primary =
+        `LVL ${entry.level} | ${compact(entry.totalXp)} total`;
+
+      secondary = atCap
+        ? 'MAX LEVEL'
+        : `${compact(entry.xp)} / ${compact(needed)} XP (${barPct}%)`;
     } else {
-      // Weekly / monthly: the bar is XP gained compared with the leader of that period.
-      barPct = topValue > 0 ? Math.round((entry.value / topValue) * 100) : 0;
+      barPct = topValue > 0
+        ? Math.round((entry.value / topValue) * 100)
+        : 0;
+
       primary = `LVL ${entry.level}`;
-      secondary = `+${compact(entry.value)} XP ${mode === 'weekly' ? 'this week' : 'this month'}`;
+
+      secondary =
+        `+${compact(entry.value)} XP ${
+          mode === 'weekly'
+            ? 'this week'
+            : 'this month'
+        }`;
     }
 
     return {
       rank: entry.rank,
       userId: entry.userId,
       user,
-      displayName: member?.displayName || user?.globalName || user?.username || null,
+      displayName:
+        member?.displayName ||
+        user?.globalName ||
+        user?.username ||
+        null,
       level: entry.level,
       primary,
       secondary,
@@ -192,43 +343,89 @@ async function renderPage({ client, guild, mode, slice, start, rangeEnd, page, t
     };
   });
 
-  const fileName = `leaderboard-${mode}-p${page + 1}.png`;
-  const attachment = await generateLeaderboardCardAttachment({
-    guildName: guild?.name || 'Server',
-    subtitle: `${meta.label} | Page ${page + 1}/${totalPages} | Ranks ${start + 1}-${rangeEnd}`,
-    entries: cardEntries,
-    fileName,
-  });
+  const fileName =
+    `leaderboard-${mode}-p${page + 1}.png`;
+
+  const attachment =
+    await generateLeaderboardCardAttachment({
+      guildName: guild?.name || 'Server',
+      subtitle:
+        `${meta.label} | Page ${page + 1}/${totalPages} | Ranks ${start + 1}-${rangeEnd}`,
+      entries: cardEntries,
+      fileName,
+    });
 
   if (attachment?.attachment) {
-    return { png: attachment.attachment, fileName, textLines: null };
+    return {
+      png: attachment.attachment,
+      fileName,
+      textLines: null,
+    };
   }
 
-  // Image generation failed: plain-text fallback so the command still works.
   const textLines = cardEntries.map(
-    (r) => `**#${r.rank}** <@${r.userId}> — Level ${r.level} • ${r.secondary}`
+    (row) =>
+      `**#${row.rank}** <@${row.userId}> — Level ${row.level} • ${row.secondary}`
   );
-  return { png: null, fileName, textLines };
+
+  return {
+    png: null,
+    fileName,
+    textLines,
+  };
 }
 
-/**
- * Builds the full message (card image + embed + controls) for one leaderboard page.
- * `replaceAttachments` must be true when editing an existing message so the old card image is dropped.
- */
-async function buildPagePayload({ guild, client, mode, page, replaceAttachments = false }) {
-  const validMode = MODE_META[mode] ? mode : 'total';
+async function buildPagePayload({
+  guild,
+  client,
+  mode,
+  page,
+  replaceAttachments = false,
+}) {
+  const validMode = MODE_META[mode]
+    ? mode
+    : 'total';
+
   const meta = MODE_META[validMode];
 
-  const { entries, version } = await getLeaderboardView(client, guild.id, validMode);
+  const {
+    entries,
+    version,
+  } = await getLeaderboardView(
+    client,
+    guild.id,
+    validMode
+  );
+
   const total = entries.length;
-  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
-  const safePage = Math.max(0, Math.min(Number.isFinite(page) ? page : 0, totalPages - 1));
+
+  const totalPages = Math.max(
+    1,
+    Math.ceil(total / PAGE_SIZE)
+  );
+
+  const safePage = Math.max(
+    0,
+    Math.min(
+      Number.isFinite(page) ? page : 0,
+      totalPages - 1
+    )
+  );
+
   const start = safePage * PAGE_SIZE;
-  const slice = entries.slice(start, start + PAGE_SIZE);
+
+  const slice = entries.slice(
+    start,
+    start + PAGE_SIZE
+  );
+
   const rangeEnd = start + slice.length;
 
-  const cacheKey = `${guild.id}:${validMode}:${safePage}:${version}`;
+  const cacheKey =
+    `${guild.id}:${validMode}:${safePage}:${version}`;
+
   let rendered = getCachedPageCard(cacheKey);
+
   if (!rendered) {
     rendered = await renderPage({
       client,
@@ -241,84 +438,141 @@ async function buildPagePayload({ guild, client, mode, page, replaceAttachments 
       totalPages,
       topValue: entries[0]?.value || 0,
     });
+
     setCachedPageCard(cacheKey, rendered);
   }
 
   let resetLine = '';
-  if (validMode === 'weekly') resetLine = `\nResets <t:${getWeeklyXpCountdown().unixTimestamp}:R>`;
-  if (validMode === 'monthly') resetLine = `\nResets <t:${getMonthlyXpCountdown().unixTimestamp}:R>`;
+
+  if (validMode === 'weekly') {
+    resetLine =
+      `\nResets <t:${getWeeklyXpCountdown().unixTimestamp}:R>`;
+  }
+
+  if (validMode === 'monthly') {
+    resetLine =
+      `\nResets <t:${getMonthlyXpCountdown().unixTimestamp}:R>`;
+  }
 
   const embed = new EmbedBuilder()
     .setColor(EMERALD_COLOR)
-    .setTitle(`${guild?.name || 'Server'} — ${meta.label}`)
+    .setTitle(
+      `${guild?.name || 'Server'} — ${meta.label}`
+    )
     .setFooter({
-      text: `Page ${safePage + 1} of ${totalPages} • ${total.toLocaleString('en-US')} ranked member${total === 1 ? '' : 's'}`,
+      text:
+        `Page ${safePage + 1} of ${totalPages} • ${total.toLocaleString('en-US')} ranked member${total === 1 ? '' : 's'}`,
     });
 
   const payload = {
     content: null,
     embeds: [embed],
     files: [],
-    components: buildComponents(safePage, totalPages, total, validMode, false),
+    components: buildComponents(
+      safePage,
+      totalPages,
+      total,
+      validMode,
+      false
+    ),
   };
 
   if (total === 0) {
-    embed.setDescription(`${meta.subtitle}${resetLine}\n\nNobody has earned XP in this period yet. Start chatting!`);
+    embed.setDescription(
+      `${meta.subtitle}${resetLine}\n\nNobody has earned XP in this period yet. Start chatting!`
+    );
   } else if (rendered.png) {
     embed
-      .setDescription(`${meta.subtitle} • Ranks **${start + 1}–${rangeEnd}** of **${total.toLocaleString('en-US')}**${resetLine}`)
+      .setDescription(
+        `${meta.subtitle} • Ranks **${start + 1}–${rangeEnd}** of **${total.toLocaleString('en-US')}**${resetLine}`
+      )
       .setImage(`attachment://${rendered.fileName}`);
-    payload.files = [new AttachmentBuilder(rendered.png, { name: rendered.fileName })];
+
+    payload.files = [
+      new AttachmentBuilder(
+        rendered.png,
+        { name: rendered.fileName }
+      ),
+    ];
   } else {
-    embed.setDescription(`${meta.subtitle}${resetLine}\n\n${rendered.textLines.join('\n')}`);
+    embed.setDescription(
+      `${meta.subtitle}${resetLine}\n\n${rendered.textLines.join('\n')}`
+    );
   }
 
-  if (replaceAttachments) payload.attachments = [];
+  if (replaceAttachments) {
+    payload.attachments = [];
+  }
 
-  return { payload, page: safePage, totalPages, total };
+  return {
+    payload,
+    page: safePage,
+    totalPages,
+    total,
+  };
 }
 
-/**
- * InteractionHelper.safeEditReply returns true/false, NOT the message, so the message has to be
- * fetched separately before a component collector can be attached to it.
- */
 async function getReplyMessage(interaction) {
   try {
     if (typeof interaction.fetchReply === 'function') {
-      const msg = await interaction.fetchReply();
-      if (msg) return msg;
+      const message = await interaction.fetchReply();
+
+      if (message) return message;
     }
-  } catch (err) {
-    logger.debug('Leaderboard: fetchReply failed:', err?.message || err);
+  } catch (error) {
+    logger.debug(
+      'Leaderboard: fetchReply failed:',
+      error?.message || error
+    );
   }
-  return interaction._responseCoordinator?.getReplyMessage?.() || null;
+
+  return interaction._responseCoordinator
+    ?.getReplyMessage?.() || null;
 }
 
 export default {
   data: new SlashCommandBuilder()
     .setName('leaderboard')
-    .setDescription("Shows the server's XP leaderboard with multiple views and pages")
+    .setDescription(
+      "Shows the server's XP leaderboard with multiple views and pages"
+    )
     .setDMPermission(false),
+
   category: 'Leveling',
 
   async execute(interaction, config, client) {
     await InteractionHelper.safeDefer(interaction);
 
-    const levelingConfig = await getLevelingConfig(client, interaction.guildId);
+    const levelingConfig = await getLevelingConfig(
+      client,
+      interaction.guildId
+    );
+
     if (!levelingConfig?.enabled) {
-      await InteractionHelper.safeEditReply(interaction, {
-        embeds: [
-          new EmbedBuilder()
-            .setColor('#f1c40f')
-            .setTitle('Leveling Disabled')
-            .setDescription('The leveling system is currently disabled on this server.'),
-        ],
-        flags: MessageFlags.Ephemeral,
-      });
+      await InteractionHelper.safeEditReply(
+        interaction,
+        {
+          embeds: [
+            new EmbedBuilder()
+              .setColor('#f1c40f')
+              .setTitle('Leveling Disabled')
+              .setDescription(
+                'The leveling system is currently disabled on this server.'
+              ),
+          ],
+          flags: MessageFlags.Ephemeral,
+        }
+      );
+
       return;
     }
 
-    const overall = await getLeaderboardView(client, interaction.guildId, 'total');
+    const overall = await getLeaderboardView(
+      client,
+      interaction.guildId,
+      'total'
+    );
+
     if (overall.entries.length === 0) {
       throw new TitanBotError(
         'No leaderboard data found',
@@ -338,21 +592,34 @@ export default {
       mode: currentMode,
       page: currentPage,
     });
+
     currentPage = initial.page;
     lastTotalPages = initial.totalPages;
     lastTotal = initial.total;
 
-    await InteractionHelper.safeEditReply(interaction, initial.payload);
+    await InteractionHelper.safeEditReply(
+      interaction,
+      initial.payload
+    );
 
     const replyMsg = await getReplyMessage(interaction);
-    if (!replyMsg || typeof replyMsg.createMessageComponentCollector !== 'function') {
-      logger.warn('Leaderboard: could not get the reply message, page controls will not respond.');
+
+    if (
+      !replyMsg ||
+      typeof replyMsg.createMessageComponentCollector !== 'function'
+    ) {
+      logger.warn(
+        'Leaderboard: could not get the reply message, page controls will not respond.'
+      );
+
       return;
     }
 
-    const collector = replyMsg.createMessageComponentCollector({ time: COLLECTOR_TIME_MS });
+    const collector =
+      replyMsg.createMessageComponentCollector({
+        time: COLLECTOR_TIME_MS,
+      });
 
-    // Re-renders the page on whichever interaction was just acknowledged (deferUpdate).
     const showPage = async (ackedInteraction) => {
       const next = await buildPagePayload({
         guild: interaction.guild,
@@ -361,94 +628,166 @@ export default {
         page: currentPage,
         replaceAttachments: true,
       });
+
       currentPage = next.page;
       lastTotalPages = next.totalPages;
       lastTotal = next.total;
+
       await ackedInteraction.editReply(next.payload);
     };
 
     collector.on('collect', async (compInt) => {
       try {
         if (compInt.user.id !== interaction.user.id) {
-          await compInt
-            .reply({
-              content: 'Only the person who ran `/leaderboard` can use these controls.',
-              flags: MessageFlags.Ephemeral,
-            })
-            .catch(() => {});
+          await compInt.reply({
+            content:
+              'Only the person who ran `/leaderboard` can use these controls.',
+            flags: MessageFlags.Ephemeral,
+          }).catch(() => {});
+
           return;
         }
 
-        // "Page x/y" button: ask which page to open in a pop-up box.
-        if (compInt.isButton() && compInt.customId === 'lb_jump') {
-          const { entries } = await getLeaderboardView(client, interaction.guildId, currentMode);
-          const totalPages = Math.max(1, Math.ceil(entries.length / PAGE_SIZE));
+        if (
+          compInt.isButton() &&
+          compInt.customId === 'lb_jump'
+        ) {
+          const { entries } = await getLeaderboardView(
+            client,
+            interaction.guildId,
+            currentMode
+          );
 
-          const modalId = `lb_jump_modal_${compInt.id}`;
-          const modal = new ModalBuilder().setCustomId(modalId).setTitle('Jump to Leaderboard Page');
+          const totalPages = Math.max(
+            1,
+            Math.ceil(entries.length / PAGE_SIZE)
+          );
+
+          const modalId =
+            `lb_jump_modal_${compInt.id}`;
+
+          const modal = new ModalBuilder()
+            .setCustomId(modalId)
+            .setTitle('Jump to Leaderboard Page');
+
           const input = new TextInputBuilder()
             .setCustomId('lb_jump_page_input')
-            .setLabel(`Page number (1 - ${totalPages})`)
+            .setLabel(
+              `Page number (1 - ${totalPages})`
+            )
             .setStyle(TextInputStyle.Short)
             .setPlaceholder('1')
             .setRequired(true)
             .setMinLength(1)
             .setMaxLength(5);
-          modal.addComponents(new ActionRowBuilder().addComponents(input));
+
+          modal.addComponents(
+            new ActionRowBuilder().addComponents(input)
+          );
+
           await compInt.showModal(modal);
 
           const modalSub = await compInt
             .awaitModalSubmit({
               time: 60_000,
-              filter: (m) => m.customId === modalId && m.user.id === interaction.user.id,
+              filter: (modalInteraction) =>
+                modalInteraction.customId === modalId &&
+                modalInteraction.user.id === interaction.user.id,
             })
             .catch(() => null);
+
           if (!modalSub) return;
 
-          const targetPageNum = Number.parseInt(modalSub.fields.getTextInputValue('lb_jump_page_input').trim(), 10);
-          if (!Number.isInteger(targetPageNum) || targetPageNum < 1 || targetPageNum > totalPages) {
-            await modalSub
-              .reply({
-                content: `Please enter a valid page number between **1** and **${totalPages}**.`,
-                flags: MessageFlags.Ephemeral,
-              })
-              .catch(() => {});
+          const targetPageNum = Number.parseInt(
+            modalSub.fields
+              .getTextInputValue('lb_jump_page_input')
+              .trim(),
+            10
+          );
+
+          if (
+            !Number.isInteger(targetPageNum) ||
+            targetPageNum < 1 ||
+            targetPageNum > totalPages
+          ) {
+            await modalSub.reply({
+              content:
+                `Please enter a valid page number between **1** and **${totalPages}**.`,
+              flags: MessageFlags.Ephemeral,
+            }).catch(() => {});
+
             return;
           }
 
           await modalSub.deferUpdate();
+
           currentPage = targetPageNum - 1;
+
           await showPage(modalSub);
+
           return;
         }
 
-        // Acknowledge FIRST (Discord only allows 3 seconds); rendering happens afterwards.
+        // Acknowledge first to avoid Discord's interaction timeout.
         await compInt.deferUpdate();
 
-        if (compInt.isStringSelectMenu() && compInt.customId === 'lb_mode_select') {
+        if (
+          compInt.isStringSelectMenu() &&
+          compInt.customId === 'lb_mode_select'
+        ) {
           const picked = compInt.values?.[0];
-          currentMode = MODE_META[picked] ? picked : 'total';
+
+          currentMode = MODE_META[picked]
+            ? picked
+            : 'total';
+
           currentPage = 0;
-        } else if (compInt.isStringSelectMenu() && compInt.customId === 'lb_page_select') {
-          currentPage = Math.max(0, Number.parseInt(compInt.values?.[0], 10) || 0);
-        } else if (compInt.isButton() && compInt.customId === 'lb_prev') {
-          currentPage = Math.max(0, currentPage - 1);
-        } else if (compInt.isButton() && compInt.customId === 'lb_next') {
-          currentPage += 1; // clamped to the last page when rendering
+        } else if (
+          compInt.isStringSelectMenu() &&
+          compInt.customId === 'lb_page_select'
+        ) {
+          currentPage = Math.max(
+            0,
+            Number.parseInt(compInt.values?.[0], 10) || 0
+          );
+        } else if (
+          compInt.isButton() &&
+          compInt.customId === 'lb_prev'
+        ) {
+          currentPage = Math.max(
+            0,
+            currentPage - 1
+          );
+        } else if (
+          compInt.isButton() &&
+          compInt.customId === 'lb_next'
+        ) {
+          currentPage += 1;
         }
 
         await showPage(compInt);
-      } catch (err) {
-        logger.error('Error in leaderboard collector:', err);
+      } catch (error) {
+        logger.error(
+          'Error in leaderboard collector:',
+          error
+        );
       }
     });
 
     collector.on('end', async () => {
-      await replyMsg
-        .edit({ components: buildComponents(currentPage, lastTotalPages, lastTotal, currentMode, true) })
-        .catch(() => {});
+      await replyMsg.edit({
+        components: buildComponents(
+          currentPage,
+          lastTotalPages,
+          lastTotal,
+          currentMode,
+          true
+        ),
+      }).catch(() => {});
     });
 
-    logger.debug(`Leaderboard displayed for guild ${interaction.guildId}`);
+    logger.debug(
+      `Leaderboard displayed for guild ${interaction.guildId}`
+    );
   },
 };
