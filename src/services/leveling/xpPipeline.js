@@ -15,9 +15,9 @@ export function computeAwardedXp({
   lastContent = '',
   voiceState = null,
   participantCount = 0,
-  eventKey = null,
   config = {},
   baseXpRange = null,
+  baseXp = null,
   nowMs = Date.now(),
 }) {
   const eligibility = sharedEligibility.evaluate({
@@ -31,18 +31,37 @@ export function computeAwardedXp({
     lastContent,
     voiceState,
     participantCount,
-    eventKey,
     config,
     now: nowMs,
   });
 
   if (!eligibility.eligible) {
-    return { allowed: false, reason: eligibility.reason, xp: 0, boost: null };
+    return {
+      allowed: false,
+      reason: eligibility.reason,
+      xp: 0,
+      boost: null,
+      cooldownKey: eligibility.cooldownKey || null,
+    };
   }
 
-  const minXp = Math.max(1, Number(baseXpRange?.min ?? config.minXp ?? 15) || 15);
-  const maxXp = Math.max(minXp, Number(baseXpRange?.max ?? config.maxXp ?? 25) || 25);
-  const rawBase = minXp + Math.floor(Math.random() * (maxXp - minXp + 1));
+  const configuredRange =
+    baseXpRange || config.xpRange || config.xpPerMessage || {};
+
+  const min = Math.max(
+    1,
+    Math.floor(Number(configuredRange.min ?? config.minXp ?? 15) || 15)
+  );
+
+  const max = Math.max(
+    min,
+    Math.floor(Number(configuredRange.max ?? config.maxXp ?? min) || min)
+  );
+
+  const rawBase =
+    baseXp !== null && baseXp !== undefined
+      ? Math.max(0, Math.floor(Number(baseXp) || 0))
+      : min + Math.floor(Math.random() * (max - min + 1));
 
   const boost = applyXpBoosts({
     baseXp: rawBase,
@@ -52,17 +71,23 @@ export function computeAwardedXp({
     nowMs,
   });
 
-  sharedEligibility.markCooldown(eligibility.cooldownKey, nowMs);
-
   return {
     allowed: true,
     reason: 'ok',
     xp: boost.finalXp,
     boost,
+    cooldownKey: eligibility.cooldownKey,
+    cooldownMs: eligibility.cooldownMs,
+    source,
   };
 }
 
 export function getThresholdForNextLevel(currentLevel, config = {}) {
   const curveCfg = normalizeCurveConfig(config.curveConfig || config);
-  return Math.max(1, getXpForLevel((Number(currentLevel) || 0) + 1, curveCfg));
+  const level = Math.max(0, Number(currentLevel) || 0);
+  const configuredMaximum = curveCfg.maxLevel ?? 1000;
+
+  if (level >= configuredMaximum) return 0;
+
+  return Math.max(1, getXpForLevel(level, curveCfg));
 }
