@@ -9,9 +9,7 @@ function sessionKey(guildId, userId) {
 }
 
 export function isVoiceStateEligible(voiceState, guild) {
-  if (!voiceState?.channelId || !voiceState.channel) {
-    return false;
-  }
+  if (!voiceState?.channelId || !voiceState.channel) return false;
 
   if (
     guild?.afkChannelId &&
@@ -58,32 +56,20 @@ export function countEligibleParticipants(channel) {
   return count;
 }
 
-/**
- * Updates in-memory voice session state on voiceStateUpdate.
- * Ended sessions must be settled by the voice-state event handler.
- */
 export function trackVoiceStateUpdate(
   oldState,
   newState,
   nowMs = Date.now()
 ) {
-  const member =
-    newState?.member || oldState?.member;
-
-  const guild =
-    newState?.guild || oldState?.guild;
+  const member = newState?.member || oldState?.member;
+  const guild = newState?.guild || oldState?.guild;
 
   if (!member || !guild || member.user?.bot) {
     return { action: 'ignore' };
   }
 
   const key = sessionKey(guild.id, member.id);
-
-  const eligibleNow = isVoiceStateEligible(
-    newState,
-    guild
-  );
-
+  const eligibleNow = isVoiceStateEligible(newState, guild);
   const existing = ACTIVE_SESSIONS.get(key);
 
   if (eligibleNow && !existing) {
@@ -103,7 +89,6 @@ export function trackVoiceStateUpdate(
     existing &&
     existing.channelId !== newState.channelId
   ) {
-    // End the old channel segment before starting a new one.
     const endedSession = { ...existing };
 
     ACTIVE_SESSIONS.set(key, {
@@ -114,7 +99,6 @@ export function trackVoiceStateUpdate(
       lastSettledAt: nowMs,
     });
 
-    // The existing event handler settles ended sessions using oldState.channel.
     return {
       action: 'ended',
       key,
@@ -179,8 +163,26 @@ export function computeVoiceSessionAward({
     };
   }
 
-  const participantCount =
-    countEligibleParticipants(channel);
+  let participantCount = countEligibleParticipants(channel);
+
+  // On leave/move, Discord may already have removed the member
+  // from the channel cache. Count their old eligible state.
+  const memberVoice = member.voice;
+
+  const memberWasEligibleHere =
+    memberVoice?.channelId === channel.id &&
+    !memberVoice.selfMute &&
+    !memberVoice.selfDeaf &&
+    !memberVoice.serverMute &&
+    !memberVoice.serverDeaf &&
+    !member.user?.bot;
+
+  if (
+    memberWasEligibleHere &&
+    !channel.members?.has?.(member.id)
+  ) {
+    participantCount += 1;
+  }
 
   const minutes = Math.max(
     1,
@@ -208,7 +210,8 @@ export function computeVoiceSessionAward({
     ],
     voiceState: member.voice,
     participantCount,
-    eventKey: `vc:${session.guildId}:${session.userId}:${Math.floor(nowMs / 60_000)}`,
+    eventKey:
+      `vc:${session.guildId}:${session.userId}:${Math.floor(nowMs / 60_000)}`,
     config,
     baseXpRange: {
       min: perMinMin * minutes,
