@@ -54,7 +54,10 @@ export function getNextWeeklyResetDate(now = new Date()) {
 
 export function getPreviousWeeklyResetDate(now = new Date()) {
   const next = getNextWeeklyResetDate(now);
-  return new Date(next.getTime() - 7 * 24 * 60 * 60 * 1000);
+
+  return new Date(
+    next.getTime() - 7 * 24 * 60 * 60 * 1000
+  );
 }
 
 export function getPreviousMonthlyResetDate(now = new Date()) {
@@ -238,16 +241,17 @@ export async function sendPeriodTop10Highlight(
     };
   });
 
-  const cardAttachment = await generateLeaderboardCardAttachment({
-    guildName: `${guild.name} — Top 10 ${periodTitle}`,
-    entries: enrichedRows,
-  });
+  const cardAttachment =
+    await generateLeaderboardCardAttachment({
+      guildName: `${guild.name} — Top 10 ${periodTitle}`,
+      entries: enrichedRows,
+    });
 
   const summaryLines = enrichedRows.length > 0
     ? enrichedRows
         .map(
-          (entry) =>
-            `**#${entry.rank}** <@${entry.userId}> — **${entry.xp.toLocaleString()}** ${periodTitle} (Lvl ${entry.level})`
+          (row) =>
+            `**#${row.rank}** <@${row.userId}> — **${row.xp.toLocaleString()}** ${periodTitle} (Lvl ${row.level})`
         )
         .join('\n')
     : `No ${periodTitle} recorded this cycle.`;
@@ -298,13 +302,13 @@ async function runScheduledPeriodCycle(
 
   const cycleKey = `cycle:${period}:${resetTimestampMs}`;
 
-  if (completedScheduleKeys.has(cycleKey)) {
-    return;
-  }
+  if (completedScheduleKeys.has(cycleKey)) return;
 
   completedScheduleKeys.add(cycleKey);
 
-  logger.info(`Starting ${label} reset cycle for ${resetIso}`);
+  logger.info(
+    `Starting ${label} reset cycle for ${resetIso}`
+  );
 
   for (const [, guild] of client.guilds.cache) {
     const state = await getPeriodResetState(client, guild.id);
@@ -348,9 +352,7 @@ async function runScheduledPeriodCycle(
   for (const [, guild] of client.guilds.cache) {
     const state = await getPeriodResetState(client, guild.id);
 
-    if (state[period] === resetIso) {
-      continue;
-    }
+    if (state[period] === resetIso) continue;
 
     try {
       await resetPeriodXp(client, guild.id, period);
@@ -369,10 +371,7 @@ async function runScheduledPeriodCycle(
 }
 
 /**
- * Restart-proof safety net.
- *
- * If the bot was offline during a weekly or monthly reset,
- * the missed reset is performed when the bot starts again.
+ * Performs missed resets after a bot restart or outage.
  */
 export async function catchUpMissedResets(
   client,
@@ -458,19 +457,31 @@ export function startXpResetScheduler(client) {
         );
       }
     } catch (error) {
-      logger.error('Error in XP reset scheduler tick:', error);
+      logger.error(
+        'Error in XP reset scheduler tick:',
+        error
+      );
     }
   };
 
   catchUpMissedResets(client).catch((error) => {
-    logger.error('Error catching up XP resets:', error);
+    logger.error(
+      'Error catching up XP resets:',
+      error
+    );
   });
 
-  setInterval(() => {
-    catchUpMissedResets(client).catch((error) => {
-      logger.error('Error catching up XP resets:', error);
-    });
-  }, CATCH_UP_INTERVAL_MS);
+  setInterval(
+    () => {
+      catchUpMissedResets(client).catch((error) => {
+        logger.error(
+          'Error catching up XP resets:',
+          error
+        );
+      });
+    },
+    CATCH_UP_INTERVAL_MS
+  );
 
   checkSchedules();
   setInterval(checkSchedules, TICK_INTERVAL_MS);
@@ -488,241 +499,244 @@ export const addXp = wrapServiceBoundary(
     xpToAdd,
     options = {}
   ) {
-    if (!guild || !member?.user?.id) {
-      throw new TypeError(
-        'A valid guild and member are required to award XP.'
-      );
-    }
+    const lockKey =
+      `leveling:${guild.id}:${member.user.id}`;
 
-    const lockKey = `leveling:${guild.id}:${member.user.id}`;
+    return await Mutex.runExclusive(
+      lockKey,
+      async () => {
+        if (!xpToAdd || xpToAdd <= 0) {
+          return null;
+        }
 
-    return await Mutex.runExclusive(lockKey, async () => {
-      const baseAmount = Number(xpToAdd);
+        const config = await getLevelingConfig(
+          client,
+          guild.id
+        );
 
-      if (!Number.isFinite(baseAmount) || baseAmount <= 0) {
-        return null;
-      }
+        if (!config.enabled) {
+          return null;
+        }
 
-      const config = await getLevelingConfig(client, guild.id);
+        const source = options.source || 'message';
 
-      if (!config?.enabled) {
-        return null;
-      }
+        const pipelineResult =
+          options.skipPipeline === true
+            ? {
+                allowed: true,
+                awardedXp: Math.max(
+                  0,
+                  Math.floor(Number(xpToAdd) || 0)
+                ),
+                multiplier: 1,
+                appliedBoosts: [],
+                capped: false,
+              }
+            : await computeAwardedXp({
+                client,
+                guild,
+                member,
+                channel: options.channel || null,
+                message: options.message || null,
+                content:
+                  options.content ??
+                  options.message?.content ??
+                  '',
+                source,
+                baseXp: xpToAdd,
+                config,
+                now: options.now || new Date(),
+                eventKey: options.eventKey,
+              });
 
-      const source = options.source || 'message';
+        if (
+          !pipelineResult?.allowed ||
+          !pipelineResult.awardedXp ||
+          pipelineResult.awardedXp <= 0
+        ) {
+          return null;
+        }
 
-      const pipelineResult =
-        options.skipPipeline === true
-          ? {
-              allowed: true,
-              awardedXp: Math.max(
-                0,
-                Math.floor(baseAmount)
-              ),
-              multiplier: 1,
-              appliedBoosts: [],
-              capped: false,
-            }
-          : await computeAwardedXp({
-              client,
-              guild,
-              member,
-              channel: options.channel || null,
-              message: options.message || null,
-              content:
-                options.content ??
-                options.message?.content ??
-                '',
-              source,
-              baseXp: baseAmount,
-              config,
-              now: options.now || new Date(),
-              eventKey: options.eventKey,
-            });
+        const finalXp = Math.max(
+          0,
+          Math.floor(
+            Number(pipelineResult.awardedXp) || 0
+          )
+        );
 
-      if (
-        !pipelineResult?.allowed ||
-        !Number(pipelineResult.awardedXp) ||
-        pipelineResult.awardedXp <= 0
-      ) {
-        return null;
-      }
+        const curveConfig = config.curveConfig || null;
 
-      const finalXp = Math.max(
-        0,
-        Math.floor(Number(pipelineResult.awardedXp) || 0)
-      );
+        let initialLevel = 0;
+        let didLevelUp = false;
+        const gainedLevels = [];
 
-      const curveConfig = config.curveConfig || null;
+        const configuredMaxLevel = Number(
+          curveConfig?.maxLevel
+        );
 
-      let initialLevel = 0;
-      let didLevelUp = false;
-      const gainedLevels = [];
+        const maxLevel =
+          Number.isFinite(configuredMaxLevel) &&
+          configuredMaxLevel > 0
+            ? Math.min(
+                1000,
+                Math.floor(configuredMaxLevel)
+              )
+            : 1000;
 
-      const configuredMaxLevel = Number(
-        curveConfig?.maxLevel
-      );
+        // Save XP and calculate levels atomically.
+        const levelData = await mutateUserLevelData(
+          client,
+          guild.id,
+          member.user.id,
+          (current) => {
+            const next = { ...current };
 
-      const maxLevel =
-        Number.isFinite(configuredMaxLevel) &&
-        configuredMaxLevel > 0
-          ? Math.min(1000, Math.floor(configuredMaxLevel))
-          : 1000;
+            initialLevel = next.level;
 
-      // This requires mutateUserLevelData() in leveling.js.
-      // PostgreSQL implementations should perform the update
-      // with SELECT ... FOR UPDATE inside a database transaction.
-      const levelData = await mutateUserLevelData(
-        client,
-        guild.id,
-        member.user.id,
-        (current) => {
-          const next = { ...current };
+            next.xp += finalXp;
+            next.totalXp += finalXp;
 
-          initialLevel = next.level;
+            next.weeklyXp =
+              (Number(next.weeklyXp) || 0) + finalXp;
 
-          next.xp += finalXp;
-          next.totalXp += finalXp;
+            next.monthlyXp =
+              (Number(next.monthlyXp) || 0) + finalXp;
 
-          next.weeklyXp =
-            (Number(next.weeklyXp) || 0) + finalXp;
+            next.lastMessage = Date.now();
 
-          next.monthlyXp =
-            (Number(next.monthlyXp) || 0) + finalXp;
-
-          next.lastMessage = Date.now();
-
-          let xpNeededForNextLevel = getXpForLevel(
-            next.level,
-            curveConfig
-          );
-
-          while (
-            next.xp >= xpNeededForNextLevel &&
-            next.level < maxLevel
-          ) {
-            next.xp -= xpNeededForNextLevel;
-            next.level += 1;
-
-            gainedLevels.push(next.level);
-
-            xpNeededForNextLevel = getXpForLevel(
+            let xpNeededForNextLevel = getXpForLevel(
               next.level,
               curveConfig
             );
+
+            while (
+              next.xp >= xpNeededForNextLevel &&
+              next.level < maxLevel
+            ) {
+              next.xp -= xpNeededForNextLevel;
+              next.level += 1;
+
+              gainedLevels.push(next.level);
+
+              xpNeededForNextLevel = getXpForLevel(
+                next.level,
+                curveConfig
+              );
+            }
+
+            didLevelUp = gainedLevels.length > 0;
+
+            return next;
+          }
+        );
+
+        for (const reachedLevel of gainedLevels) {
+          logger.info(
+            `✦ ${member.user.tag} leveled up to level ${reachedLevel} in ${guild.name}`
+          );
+        }
+
+        let roleSyncResult = null;
+
+        if (didLevelUp) {
+          try {
+            roleSyncResult = await syncLevelRoleRewards({
+              guild,
+              member,
+              level: levelData.level,
+              config,
+              highestOnly: Boolean(options.highestOnly),
+            });
+          } catch (roleError) {
+            logger.error(
+              'Failed to synchronize level reward roles:',
+              roleError
+            );
+
+            roleSyncResult = {
+              assigned: [],
+              removed: [],
+              skipped: [],
+              failures: [
+                {
+                  reason: 'role_sync_error',
+                  error: roleError?.message || String(roleError),
+                },
+              ],
+            };
           }
 
-          didLevelUp = gainedLevels.length > 0;
+          if (
+            config.announceLevelUp &&
+            options.announce !== false
+          ) {
+            await sendLevelUpAnnouncement(
+              guild,
+              member,
+              levelData,
+              config,
+              initialLevel
+            );
+          }
 
-          return next;
-        }
-      );
-
-      for (const reachedLevel of gainedLevels) {
-        logger.info(
-          `✦ ${member.user.tag} leveled up to level ${reachedLevel} in ${guild.name}`
-        );
-      }
-
-      let roleSyncResult = null;
-
-      if (didLevelUp) {
-        try {
-          roleSyncResult = await syncLevelRoleRewards({
-            guild,
-            member,
-            level: levelData.level,
-            config,
-            highestOnly: Boolean(options.highestOnly),
-          });
-        } catch (roleError) {
-          logger.error(
-            'Failed to synchronize level reward roles:',
-            roleError
-          );
-
-          roleSyncResult = {
-            assigned: [],
-            removed: [],
-            skipped: [],
-            failures: [
-              {
-                reason: 'role_sync_error',
-                error: roleError?.message || String(roleError),
+          try {
+            await logEvent({
+              client,
+              guildId: guild.id,
+              eventType: EVENT_TYPES.LEVELING_LEVELUP,
+              data: {
+                title: 'Level Up',
+                lines: [
+                  formatLogLine(
+                    'Member',
+                    `${member.user.tag} (\`${member.user.id}\`)`
+                  ),
+                  formatLogLine('Source', source),
+                  formatLogLine(
+                    'Level Transition',
+                    `${initialLevel} ➔ ${levelData.level}`
+                  ),
+                  formatLogLine(
+                    'Levels Gained',
+                    (levelData.level - initialLevel).toString()
+                  ),
+                  formatLogLine(
+                    'Total XP',
+                    levelData.totalXp.toString()
+                  ),
+                ],
+                userId: member.user.id,
               },
-            ],
-          };
+            });
+          } catch (logError) {
+            logger.debug(
+              'Failed to log leveling event:',
+              logError.message
+            );
+          }
         }
 
-        if (
-          config.announceLevelUp &&
-          options.announce !== false
-        ) {
-          await sendLevelUpAnnouncement(
-            guild,
-            member,
-            levelData,
-            config,
-            initialLevel
-          );
-        }
-
-        try {
-          await logEvent({
-            client,
-            guildId: guild.id,
-            eventType: EVENT_TYPES.LEVELING_LEVELUP,
-            data: {
-              title: 'Level Up',
-              lines: [
-                formatLogLine(
-                  'Member',
-                  `${member.user.tag} (\`${member.user.id}\`)`
-                ),
-                formatLogLine('Source', source),
-                formatLogLine(
-                  'Level Transition',
-                  `${initialLevel} ➔ ${levelData.level}`
-                ),
-                formatLogLine(
-                  'Levels Gained',
-                  (levelData.level - initialLevel).toString()
-                ),
-                formatLogLine(
-                  'Total XP',
-                  levelData.totalXp.toString()
-                ),
-              ],
-              userId: member.user.id,
-            },
-          });
-        } catch (logError) {
-          logger.debug(
-            'Failed to log leveling event:',
-            logError.message
-          );
-        }
+        return {
+          oldLevel: initialLevel,
+          level: levelData.level,
+          xp: levelData.xp,
+          totalXp: levelData.totalXp,
+          weeklyXp: levelData.weeklyXp,
+          monthlyXp: levelData.monthlyXp,
+          xpNeeded: getXpToNextLevel(
+            levelData.level,
+            curveConfig
+          ),
+          awardedXp: finalXp,
+          multiplier: pipelineResult.multiplier ?? 1,
+          appliedBoosts:
+            pipelineResult.appliedBoosts ?? [],
+          capped: Boolean(pipelineResult.capped),
+          leveledUp: didLevelUp,
+          roleSyncResult,
+        };
       }
-
-      return {
-        oldLevel: initialLevel,
-        level: levelData.level,
-        xp: levelData.xp,
-        totalXp: levelData.totalXp,
-        weeklyXp: levelData.weeklyXp,
-        monthlyXp: levelData.monthlyXp,
-        xpNeeded: getXpToNextLevel(
-          levelData.level,
-          curveConfig
-        ),
-        awardedXp: finalXp,
-        multiplier: pipelineResult.multiplier ?? 1,
-        appliedBoosts: pipelineResult.appliedBoosts ?? [],
-        capped: Boolean(pipelineResult.capped),
-        leveledUp: didLevelUp,
-        roleSyncResult,
-      };
-    });
+    );
   },
   {
     service: 'xpSystem',
@@ -810,10 +824,10 @@ async function sendLevelUpAnnouncement(
       '{user} leveled up from **{oldLevel}** ➔ **{level}**!'
     )
       .replace(/{user}/g, member.toString())
-      .replace(/{oldLevel}/g, String(oldLevel))
-      .replace(/{level}/g, String(levelData.level))
-      .replace(/{xp}/g, String(levelData.xp))
-      .replace(/{xpNeeded}/g, String(nextXp));
+      .replace(/{oldLevel}/g, oldLevel)
+      .replace(/{level}/g, levelData.level)
+      .replace(/{xp}/g, levelData.xp)
+      .replace(/{xpNeeded}/g, nextXp);
 
     const cardAttachment =
       await generateLevelUpCardAttachment({
