@@ -1,5 +1,6 @@
 import { getAllLevelRows, onLevelDataChanged } from './leveling.js';
 import { logger } from '../../utils/logger.js';
+import { onActivityStatsChanged } from './activityStats.js';
 
 /**
  * In-memory leaderboard cache.
@@ -12,7 +13,7 @@ import { logger } from '../../utils/logger.js';
  * - Rendered leaderboard page images are cached too, so flipping between pages is instant.
  */
 
-export const LEADERBOARD_MODES = ['total', 'weekly', 'monthly'];
+export const LEADERBOARD_MODES = ['total', 'weekly', 'monthly', 'reactions', 'voice'];
 
 const REFRESH_AFTER_MS = 5 * 60 * 1000;
 const PAGE_CARD_TTL_MS = 10 * 60 * 1000;
@@ -89,6 +90,12 @@ function compare(mode) {
   if (mode === 'monthly') {
     return (a, b) => b.monthlyXp - a.monthlyXp || b.totalXp - a.totalXp || (a.userId < b.userId ? -1 : 1);
   }
+  if (mode === 'reactions') {
+    return (a, b) => b.reactionCount - a.reactionCount || (a.userId < b.userId ? -1 : 1);
+  }
+  if (mode === 'voice') {
+    return (a, b) => b.voiceTimeSeconds - a.voiceTimeSeconds || (a.userId < b.userId ? -1 : 1);
+  }
   return (a, b) => b.totalXp - a.totalXp || b.level - a.level || (a.userId < b.userId ? -1 : 1);
 }
 
@@ -106,13 +113,19 @@ export async function getLeaderboardView(client, guildId, mode = 'total') {
 
     if (safeMode === 'weekly') entries = entries.filter((e) => e.weeklyXp > 0);
     else if (safeMode === 'monthly') entries = entries.filter((e) => e.monthlyXp > 0);
+    else if (safeMode === 'reactions') entries = entries.filter((e) => e.reactionCount > 0);
+    else if (safeMode === 'voice') entries = entries.filter((e) => e.voiceTimeSeconds > 0);
     else entries = entries.filter((e) => e.totalXp > 0 || e.level > 0);
 
     entries.sort(compare(safeMode));
     entries.forEach((entry, i) => {
       entry.rank = i + 1;
       entry.value =
-        safeMode === 'weekly' ? entry.weeklyXp : safeMode === 'monthly' ? entry.monthlyXp : entry.totalXp;
+        safeMode === 'weekly' ? entry.weeklyXp
+          : safeMode === 'monthly' ? entry.monthlyXp
+          : safeMode === 'reactions' ? entry.reactionCount
+          : safeMode === 'voice' ? entry.voiceTimeSeconds
+          : entry.totalXp;
     });
     state.sorted.set(safeMode, entries);
   }
@@ -192,6 +205,7 @@ onLevelDataChanged((guildId, userId, data) => {
   if (data === null) {
     state.rows.delete(userId);
   } else {
+    const previous = state.rows.get(userId);
     state.rows.set(userId, {
       userId,
       level: data.level,
@@ -199,11 +213,29 @@ onLevelDataChanged((guildId, userId, data) => {
       totalXp: data.totalXp,
       weeklyXp: data.weeklyXp,
       monthlyXp: data.monthlyXp,
+      reactionCount: data.reactionCount ?? previous?.reactionCount ?? 0,
+      voiceTimeSeconds: data.voiceTimeSeconds ?? previous?.voiceTimeSeconds ?? 0,
       lastMessage: data.lastMessage,
       rank: 0,
     });
   }
 
+  if (state.refreshing) state.patched.add(userId);
+  bump(state);
+});
+
+
+// Activity counters are independent of XP awards, but update the same cache.
+onActivityStatsChanged((guildId, userId, stats) => {
+  const state = guilds.get(guildId);
+  if (!state || !state.loadedAt) return;
+  const row = state.rows.get(userId) || {
+    userId, level: 0, xp: 0, totalXp: 0, weeklyXp: 0, monthlyXp: 0,
+    lastMessage: 0, rank: 0, reactionCount: 0, voiceTimeSeconds: 0,
+  };
+  row.reactionCount = stats.reactionCount;
+  row.voiceTimeSeconds = stats.voiceTimeSeconds;
+  state.rows.set(userId, row);
   if (state.refreshing) state.patched.add(userId);
   bump(state);
 });
