@@ -2,6 +2,7 @@ import { Events } from 'discord.js';
 import { getLevelingConfig } from '../services/leveling/leveling.js';
 import { addXp } from '../services/leveling/xpSystem.js';
 import { evaluateReactionXp } from '../services/leveling/reactionXp.js';
+import { recordReactionReceived } from '../services/leveling/activityStats.js';
 import { logger } from '../utils/logger.js';
 
 export default {
@@ -27,12 +28,14 @@ export default {
         guild.id
       );
 
-      if (
-        !config?.enabled ||
-        config?.sources?.reaction === false
-      ) {
-        return;
+      if (!config?.enabled) return;
+
+      const authorId = reaction.message.author?.id;
+      if (authorId && authorId !== user.id && !reaction.message.author?.bot) {
+        await recordReactionReceived(client, guild.id, authorId, 1);
       }
+
+      if (config?.sources?.reaction === false) return;
 
       const reactorMember =
         guild.members.cache.get(user.id) ||
@@ -43,7 +46,6 @@ export default {
         : [];
 
       let authorRoleIds = [];
-      const authorId = reaction.message.author?.id;
 
       if (authorId && authorId !== user.id) {
         const authorMember =
