@@ -1,4 +1,3 @@
-
 import { PermissionFlagsBits } from 'discord.js';
 import { logger } from '../../utils/logger.js';
 import {
@@ -68,7 +67,7 @@ export async function syncLevelRoleRewards({
   member,
   level,
   config = {},
-  highestOnly = false,
+  highestOnly = true,
 }) {
   const result = {
     assigned: [],
@@ -126,7 +125,7 @@ export async function syncLevelRoleRewards({
   const targetRules = highestOnly
     ? eligibleRules.filter(
         (rule) => rule.level === maxEligibleLevel
-      )
+      ).slice(-1)
     : eligibleRules.filter(
         (rule) =>
           rule.stackable ||
