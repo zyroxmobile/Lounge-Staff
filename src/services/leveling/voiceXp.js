@@ -1,4 +1,3 @@
-
 import { computeAwardedXp } from './xpPipeline.js';
 import { logger } from '../../utils/logger.js';
 
@@ -79,6 +78,7 @@ export function trackVoiceStateUpdate(
       channelId: newState.channelId,
       startedAt: nowMs,
       lastSettledAt: nowMs,
+      lastVoiceStatsAt: nowMs,
     });
 
     return { action: 'started', key };
@@ -97,6 +97,7 @@ export function trackVoiceStateUpdate(
       channelId: newState.channelId,
       startedAt: nowMs,
       lastSettledAt: nowMs,
+      lastVoiceStatsAt: nowMs,
     });
 
     return {
