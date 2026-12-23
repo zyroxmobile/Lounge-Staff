@@ -1,9 +1,14 @@
-
 /**
  * Shared XP progression curve helpers.
  *
  * The level parameter represents the member's CURRENT level.
  * The result is the XP required to reach the next level.
+ *
+ * The exponential progression has been replaced with a power curve:
+ * XP required = baseXp * (current level + 1) ^ 1.5
+ *
+ * This provides steadily increasing requirements without exponential
+ * overflow at higher levels.
  */
 
 export const XP_CURVES = Object.freeze({
@@ -19,6 +24,8 @@ const DEFAULTS = Object.freeze({
   linearStep: 150,
   maxLevel: 1000,
 });
+
+const POWER_EXPONENT = 1.5;
 
 function finiteNumber(value, fallback) {
   const number = Number(value);
@@ -114,8 +121,10 @@ export function getXpForLevel(level, rawConfig = {}) {
 
     case XP_CURVES.EXPONENTIAL:
     default:
+      // Power curve: 100 * (level + 1)^1.5 by default.
+      // The +1 ensures level 0 requires baseXp.
       threshold =
-        cfg.baseXp * Math.pow(cfg.multiplier, lvl);
+        cfg.baseXp * Math.pow(lvl + 1, POWER_EXPONENT);
       break;
   }
 
