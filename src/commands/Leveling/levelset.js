@@ -3,6 +3,7 @@ import { logger } from '../../utils/logger.js';
 import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
 import { checkUserPermissions } from '../../utils/permissionGuard.js';
 import { setUserLevel, getLevelingConfig } from '../../services/leveling/leveling.js';
+import { syncMemberLevelRoleRewards } from '../../services/leveling/xpSystem.js';
 import { createEmbed } from '../../utils/embeds.js';
 
 import { InteractionHelper } from '../../utils/interactionHelper.js';
@@ -63,12 +64,19 @@ export default {
     }
 
     const userData = await setUserLevel(client, interaction.guildId, targetUser.id, newLevel);
+    const roleSync = await syncMemberLevelRoleRewards(
+      interaction.guild, member, newLevel, levelingConfig, true
+    );
+
+    const roleStatus = roleSync.failures?.length
+      ? `\n\n⚠️ Level saved, but ${roleSync.failures.length} role operation(s) failed. Check Lounge Staff's Manage Roles permission and role hierarchy.`
+      : `\n\nReward roles synchronized: **${roleSync.assigned?.length || 0} assigned**, **${roleSync.removed?.length || 0} lower/obsolete roles removed**.`;
 
     await InteractionHelper.safeEditReply(interaction, {
       embeds: [
         createEmbed({
           title: 'Level Set',
-          description: `Successfully set ${targetUser.tag}'s level to **${newLevel}**.\n**Total XP:** ${userData.totalXp}`,
+          description: `Successfully set ${targetUser.tag}'s level to **${newLevel}**.\n**Total XP:** ${userData.totalXp}${roleStatus}`, 
           color: 'success'
         })
       ]
