@@ -1,4 +1,3 @@
-
 import { Events } from 'discord.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -347,9 +346,10 @@ async function handleLeveling(message, client) {
 
     if (!member) return;
 
+    // Prefer the dashboard-managed range over a potentially stale legacy value.
     const range =
-      levelingConfig.xpPerMessage ||
       levelingConfig.xpRange ||
+      levelingConfig.xpPerMessage ||
       { min: 15, max: 25 };
 
     const minXp = Math.max(
