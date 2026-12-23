@@ -60,7 +60,6 @@ function buildDashboardEmbed(cfg, guild) {
     const rules = normalizeRoleRewardRules(cfg.roleRewardRules, cfg.roleRewards);
     const rewardsValue = rules.length > 0
         ? rules
-            .slice(0, 12)
             .map((r) => `Level **${r.level}** → <@&${r.roleId}>`)
             .join('\n')
         : '`None configured`';
