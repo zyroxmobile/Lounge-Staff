@@ -1,4 +1,3 @@
-
 // xpSystem.js
 
 import { EmbedBuilder } from 'discord.js';
@@ -645,7 +644,7 @@ export const addXp = wrapServiceBoundary(
               member,
               level: levelData.level,
               config,
-              highestOnly: Boolean(options.highestOnly),
+              highestOnly: options.highestOnly !== false,
             });
           } catch (roleError) {
             logger.error(
@@ -750,7 +749,7 @@ export async function syncMemberLevelRoleRewards(
   member,
   level,
   config = null,
-  highestOnly = false
+  highestOnly = true
 ) {
   const resolvedConfig =
     config ||
