@@ -1,4 +1,3 @@
-
 import {
   SlashCommandBuilder,
   EmbedBuilder,
@@ -67,6 +66,16 @@ const MODE_META = {
     subtitle: 'Top Members by Monthly XP',
     description: 'Most XP gained this month',
   },
+  reactions: {
+    label: 'Reactions Received',
+    subtitle: 'Top Members by Reactions Received',
+    description: 'Most reactions received on their messages',
+  },
+  voice: {
+    label: 'Voice Time',
+    subtitle: 'Top Members by Eligible Voice Time',
+    description: 'Most time spent active in voice channels',
+  },
 };
 
 function compact(num) {
@@ -85,6 +94,16 @@ function compact(num) {
   }
 
   return n.toLocaleString('en-US');
+}
+
+function formatDuration(totalSeconds) {
+  const seconds = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+  const days = Math.floor(seconds / 86400);
+  const hours = Math.floor((seconds % 86400) / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  if (days > 0) return `${days}d ${hours}h`;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
 }
 
 async function resolveUsers(client, guild, userIds) {
@@ -319,12 +338,15 @@ async function renderPage({
 
       primary = `LVL ${entry.level}`;
 
-      secondary =
-        `+${compact(entry.value)} XP ${
-          mode === 'weekly'
-            ? 'this week'
-            : 'this month'
-        }`;
+      if (mode === 'weekly') {
+        secondary = `+${compact(entry.value)} XP this week`;
+      } else if (mode === 'monthly') {
+        secondary = `+${compact(entry.value)} XP this month`;
+      } else if (mode === 'reactions') {
+        secondary = `${compact(entry.value)} reactions received`;
+      } else {
+        secondary = `${formatDuration(entry.value)} in voice`;
+      }
     }
 
     return {
@@ -479,7 +501,7 @@ async function buildPagePayload({
 
   if (total === 0) {
     embed.setDescription(
-      `${meta.subtitle}${resetLine}\n\nNobody has earned XP in this period yet. Start chatting!`
+      `${meta.subtitle}${resetLine}\n\nThere is no activity recorded for this leaderboard yet.`
     );
   } else if (rendered.png) {
     embed
@@ -572,14 +594,6 @@ export default {
       interaction.guildId,
       'total'
     );
-
-    if (overall.entries.length === 0) {
-      throw new TitanBotError(
-        'No leaderboard data found',
-        ErrorTypes.DATABASE,
-        'No level data found yet. Start chatting to gain XP!'
-      );
-    }
 
     let currentPage = 0;
     let currentMode = 'total';
