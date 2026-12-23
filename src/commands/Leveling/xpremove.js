@@ -1,4 +1,3 @@
-
 import {
   SlashCommandBuilder,
   EmbedBuilder,
@@ -64,15 +63,6 @@ export default {
         .setRequired(true)
     )
 
-    .addBooleanOption((option) =>
-      option
-        .setName('highest_only')
-        .setDescription(
-          'Keep only the highest earned level reward role when syncing'
-        )
-        .setRequired(false)
-    )
-
     .addStringOption((option) =>
       option
         .setName('reason')
@@ -124,8 +114,7 @@ export default {
       true
     );
 
-    const highestOnly =
-      interaction.options.getBoolean('highest_only') ?? false;
+    const highestOnly = true;
 
     const reason =
       interaction.options.getString('reason')?.trim() ||
