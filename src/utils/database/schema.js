@@ -1,4 +1,3 @@
-
 /**
  * Single source of truth for the PostgreSQL schema.
  * Includes backward-compatible upgrades for existing databases.
@@ -121,6 +120,17 @@ export const tableStatements = [
   `ALTER TABLE ${t.user_levels}
    ADD COLUMN IF NOT EXISTS monthly_xp BIGINT NOT NULL DEFAULT 0`,
 
+  `CREATE TABLE IF NOT EXISTS ${t.leveling_activity_stats} (
+    guild_id VARCHAR(20) NOT NULL,
+    user_id VARCHAR(20) NOT NULL,
+    reaction_count BIGINT NOT NULL DEFAULT 0,
+    voice_time_seconds BIGINT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (guild_id, user_id),
+    FOREIGN KEY (guild_id) REFERENCES ${t.guilds}(id) ON DELETE CASCADE
+  )`,
+
   `CREATE TABLE IF NOT EXISTS ${t.economy} (
     guild_id VARCHAR(20),
     user_id VARCHAR(20),
@@ -201,6 +211,8 @@ export const indexStatements = [
   `CREATE INDEX IF NOT EXISTS idx_user_levels_xp ON ${t.user_levels}(xp)`,
   `CREATE INDEX IF NOT EXISTS idx_user_levels_weekly ON ${t.user_levels}(guild_id, weekly_xp DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_user_levels_monthly ON ${t.user_levels}(guild_id, monthly_xp DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_leveling_activity_reactions ON ${t.leveling_activity_stats}(guild_id, reaction_count DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_leveling_activity_voice_time ON ${t.leveling_activity_stats}(guild_id, voice_time_seconds DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_economy_guild_id ON ${t.economy}(guild_id)`,
   `CREATE INDEX IF NOT EXISTS idx_verification_audit_guild_id ON ${t.verification_audit}(guild_id)`,
   `CREATE INDEX IF NOT EXISTS idx_verification_audit_user_id ON ${t.verification_audit}(user_id)`,
@@ -225,6 +237,7 @@ export const triggerDefinitions = [
   { name: 'update_welcome_configs_updated_at', table: t.welcome_configs },
   { name: 'update_leveling_configs_updated_at', table: t.leveling_configs },
   { name: 'update_user_levels_updated_at', table: t.user_levels },
+  { name: 'update_leveling_activity_stats_updated_at', table: t.leveling_activity_stats },
   { name: 'update_economy_updated_at', table: t.economy },
   { name: 'update_application_roles_updated_at', table: t.application_roles },
   { name: 'update_invite_tracking_updated_at', table: t.invite_tracking },
