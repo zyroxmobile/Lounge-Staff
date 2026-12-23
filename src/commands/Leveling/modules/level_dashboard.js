@@ -41,7 +41,11 @@ function buildDashboardEmbed(cfg, guild) {
     const msgPreview = `\`${rawMsg.length > 60 ? rawMsg.substring(0, 60) + '…' : rawMsg}\``;
 
     const curve = normalizeCurveConfig(cfg.curveConfig || {});
-    const curveSummary = `${curve.curve} (base ${curve.baseXp}, mult ${curve.multiplier}, step ${curve.linearStep}, cap ${curve.maxLevel ?? '∞'})`;
+    const curveName = curve.curve === 'exponential' ? 'Power' : curve.curve;
+    const curveFormula = curve.curve === 'exponential'
+        ? `base × (level + 1)^1.5`
+        : curve.curve === 'linear' ? `base + level × step` : 'fixed base XP';
+    const curveSummary = `${curveName}: ${curveFormula} (base ${curve.baseXp}, linear step ${curve.linearStep}, maximum level ${curve.maxLevel})`;
 
     const boosts = cfg.xpBoosts || {};
     const stackingPolicy = boosts.stackingPolicy || cfg.boostStackingPolicy || 'highest';
@@ -57,13 +61,7 @@ function buildDashboardEmbed(cfg, guild) {
     const rewardsValue = rules.length > 0
         ? rules
             .slice(0, 12)
-            .map((r) => {
-                const flags = [
-                    r.stackable === false ? 'non-stackable' : 'stackable',
-                    r.removePrevious ? 'removes-prev' : null,
-                ].filter(Boolean).join(', ');
-                return `Level **${r.level}** → <@&${r.roleId}> *(${flags})*`;
-            })
+            .map((r) => `Level **${r.level}** → <@&${r.roleId}>`)
             .join('\n')
         : '`None configured`';
 
@@ -86,7 +84,7 @@ function buildDashboardEmbed(cfg, guild) {
             { name: 'Progression Curve', value: `\`${curveSummary}\``, inline: false },
             { name: 'Boost Stacking & Caps', value: `Policy: **${stackingPolicy}** • Cap: **${xpCap}** • Rules: ${roleBoostCount} role, ${channelBoostCount} ch, ${eventBoostCount} event`, inline: false },
             { name: 'Level-up Message', value: msgPreview, inline: false },
-            { name: 'Multi-Role Rewards', value: rewardsValue, inline: false },
+            { name: 'Level Reward Role Policy', value: `**Highest eligible reward only**\n${rewardsValue}`, inline: false },
             { name: 'Ignored Channels', value: ignoredChValue, inline: true },
             { name: 'Ignored Roles', value: ignoredRoValue, inline: true },
         )
@@ -345,9 +343,9 @@ async function handleCurveConfig(selectInteraction, rootInteraction, cfg, guildI
 
     const curveInput = new TextInputBuilder()
         .setCustomId('curve_type')
-        .setLabel('Curve (linear, exponential, flat)')
+        .setLabel('Curve (linear, power, flat)')
         .setStyle(TextInputStyle.Short)
-        .setValue(current.curve)
+        .setValue(current.curve === 'exponential' ? 'power' : current.curve)
         .setRequired(true);
 
     const baseXpInput = new TextInputBuilder()
@@ -355,13 +353,6 @@ async function handleCurveConfig(selectInteraction, rootInteraction, cfg, guildI
         .setLabel('Base XP (min 10)')
         .setStyle(TextInputStyle.Short)
         .setValue(String(current.baseXp))
-        .setRequired(true);
-
-    const multiplierInput = new TextInputBuilder()
-        .setCustomId('multiplier')
-        .setLabel('Multiplier (e.g. 1.2 or 1.5)')
-        .setStyle(TextInputStyle.Short)
-        .setValue(String(current.multiplier))
         .setRequired(true);
 
     const linearStepInput = new TextInputBuilder()
@@ -373,15 +364,14 @@ async function handleCurveConfig(selectInteraction, rootInteraction, cfg, guildI
 
     const maxLevelInput = new TextInputBuilder()
         .setCustomId('max_level')
-        .setLabel('Max level (0 or blank for unlimited)')
+        .setLabel('Maximum level (1–1000; 1000 is hard cap)')
         .setStyle(TextInputStyle.Short)
-        .setValue(current.maxLevel ? String(current.maxLevel) : '0')
-        .setRequired(false);
+        .setValue(String(current.maxLevel || 1000))
+        .setRequired(true);
 
     modal.addComponents(
         new ActionRowBuilder().addComponents(curveInput),
         new ActionRowBuilder().addComponents(baseXpInput),
-        new ActionRowBuilder().addComponents(multiplierInput),
         new ActionRowBuilder().addComponents(linearStepInput),
         new ActionRowBuilder().addComponents(maxLevelInput),
     );
@@ -398,38 +388,37 @@ async function handleCurveConfig(selectInteraction, rootInteraction, cfg, guildI
     if (!submitted) return;
 
     const rawCurve = submitted.fields.getTextInputValue('curve_type').trim().toLowerCase();
-    if (!Object.values(XP_CURVES).includes(rawCurve)) {
+    if (!['linear', 'power', 'exponential', 'flat'].includes(rawCurve)) {
         await replyUserError(submitted, {
             type: ErrorTypes.VALIDATION,
-            message: 'Curve must be **linear**, **exponential**, or **flat**.',
+            message: 'Curve must be **linear**, **power**, or **flat**.',
         });
         return;
     }
 
     const baseXp = Number(submitted.fields.getTextInputValue('base_xp').trim());
-    const multiplier = Number(submitted.fields.getTextInputValue('multiplier').trim());
     const linearStep = Number(submitted.fields.getTextInputValue('linear_step').trim());
-    const rawMaxLevel = Number(submitted.fields.getTextInputValue('max_level').trim() || '0');
+    const rawMaxLevel = Number(submitted.fields.getTextInputValue('max_level').trim());
 
     if (
         !Number.isFinite(baseXp) || baseXp < 10 ||
-        !Number.isFinite(multiplier) || multiplier < 0.1 ||
         !Number.isFinite(linearStep) || linearStep < 10 ||
-        !Number.isFinite(rawMaxLevel) || rawMaxLevel < 0 || rawMaxLevel > 1000
+        !Number.isFinite(rawMaxLevel) || rawMaxLevel < 1 || rawMaxLevel > 1000
     ) {
         await replyUserError(submitted, {
             type: ErrorTypes.VALIDATION,
-            message: 'Check your numbers: Base XP >= 10, Multiplier >= 0.1, Linear step >= 10, Max level 0–1000.',
+            message: 'Check your numbers: Base XP >= 10, Linear step >= 10, and maximum level must be between 1 and 1000.',
         });
         return;
     }
 
-    const maxLevel = rawMaxLevel > 0 ? Math.floor(rawMaxLevel) : null;
+    const maxLevel = Math.floor(rawMaxLevel);
+    const curveType = rawCurve === 'power' ? XP_CURVES.EXPONENTIAL : rawCurve;
 
     cfg.curveConfig = normalizeCurveConfig({
-        curve: rawCurve,
+        curve: curveType,
         baseXp: Math.floor(baseXp),
-        multiplier,
+        multiplier: current.multiplier,
         linearStep: Math.floor(linearStep),
         maxLevel,
     });
@@ -440,7 +429,7 @@ async function handleCurveConfig(selectInteraction, rootInteraction, cfg, guildI
         embeds: [
             successEmbed(
                 '📈 Progression Curve Updated',
-                `Curve set to **${cfg.curveConfig.curve}** (base **${cfg.curveConfig.baseXp}**, mult **${cfg.curveConfig.multiplier}**, step **${cfg.curveConfig.linearStep}**, cap **${cfg.curveConfig.maxLevel ?? '∞'}**).`,
+                `Curve set to **${cfg.curveConfig.curve === 'exponential' ? 'power' : cfg.curveConfig.curve}** (base **${cfg.curveConfig.baseXp}**, exponent **1.5** for power, linear step **${cfg.curveConfig.linearStep}**, maximum level **${cfg.curveConfig.maxLevel}**).`,
             ),
         ],
         flags: MessageFlags.Ephemeral,
@@ -543,20 +532,6 @@ async function handleRoleRewardAdd(selectInteraction, rootInteraction, cfg, guil
         .setValue('1')
         .setRequired(true);
 
-    const stackableInput = new TextInputBuilder()
-        .setCustomId('stackable')
-        .setLabel('Stackable? (true or false)')
-        .setStyle(TextInputStyle.Short)
-        .setValue('true')
-        .setRequired(true);
-
-    const removePrevInput = new TextInputBuilder()
-        .setCustomId('remove_previous')
-        .setLabel('Remove previous level roles? (true or false)')
-        .setStyle(TextInputStyle.Short)
-        .setValue('false')
-        .setRequired(true);
-
     const roleSelect = new RoleSelectMenuBuilder()
         .setCustomId('reward_role')
         .setPlaceholder('Select reward role...')
@@ -571,8 +546,6 @@ async function handleRoleRewardAdd(selectInteraction, rootInteraction, cfg, guil
 
     modal.addComponents(
         new ActionRowBuilder().addComponents(levelInput),
-        new ActionRowBuilder().addComponents(stackableInput),
-        new ActionRowBuilder().addComponents(removePrevInput),
     );
     modal.addLabelComponents(roleLabel);
 
@@ -597,8 +570,8 @@ async function handleRoleRewardAdd(selectInteraction, rootInteraction, cfg, guil
     }
 
     const roleId = submitted.fields.getField('reward_role').values[0];
-    const stackable = submitted.fields.getTextInputValue('stackable').trim().toLowerCase() !== 'false';
-    const removePrevious = submitted.fields.getTextInputValue('remove_previous').trim().toLowerCase() === 'true';
+    const stackable = false;
+    const removePrevious = true;
 
     const existingRules = normalizeRoleRewardRules(cfg.roleRewardRules, cfg.roleRewards);
     const filtered = existingRules.filter((r) => !(r.level === level && r.roleId === roleId));
@@ -613,7 +586,7 @@ async function handleRoleRewardAdd(selectInteraction, rootInteraction, cfg, guil
         embeds: [
             successEmbed(
                 '🏆 Role Reward Rule Added',
-                `<@&${roleId}> will be awarded at level **${level}** (${stackable ? 'stackable' : 'non-stackable'}${removePrevious ? ', removes previous roles' : ''}).`,
+                `<@&${roleId}> will be awarded at level **${level}**. Only the highest eligible reward role will be kept.`,
             ),
         ],
         flags: MessageFlags.Ephemeral,
