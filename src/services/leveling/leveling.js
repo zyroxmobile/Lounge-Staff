@@ -1,4 +1,3 @@
-
 // leveling.js
 
 import { EmbedBuilder } from 'discord.js';
@@ -8,6 +7,7 @@ import { TitanBotError, ErrorTypes } from '../../utils/errorHandler.js';
 import { getUserLevelKey, getUserLevelPrefix } from '../../utils/database/keys.js';
 import { botConfig } from '../../config/bot.js';
 import { Mutex } from '../../utils/mutex.js';
+import { getGuildActivityStats } from './activityStats.js';
 import {
   XP_CURVES,
   normalizeCurveConfig,
@@ -150,7 +150,7 @@ export function getXpForLevel(level, curveConfig = null) {
     return getCurveXpForLevel(level, curveConfig);
   }
 
-  return Math.round(BASE_XP * Math.pow(level, 1.5));
+  return Math.round(BASE_XP * Math.pow(level + 1, 1.5));
 }
 
 export function getLevelFromXp(xp, curveConfig = null) {
@@ -325,7 +325,26 @@ export async function getAllLevelRows(client, guildId) {
     }
   }
 
-  return rows;
+  // Activity leaderboards include members even if they have not earned XP.
+  const activityStats = await getGuildActivityStats(client, String(guildId));
+  const rowsByUser = new Map(rows.map((row) => [row.userId, row]));
+
+  for (const [userId, stats] of activityStats) {
+    const existing = rowsByUser.get(userId) || {
+      userId, level: 0, xp: 0, totalXp: 0, weeklyXp: 0, monthlyXp: 0,
+      lastMessage: 0, rank: 0,
+    };
+    existing.reactionCount = stats.reactionCount;
+    existing.voiceTimeSeconds = stats.voiceTimeSeconds;
+    rowsByUser.set(userId, existing);
+  }
+
+  for (const row of rowsByUser.values()) {
+    row.reactionCount ??= 0;
+    row.voiceTimeSeconds ??= 0;
+  }
+
+  return [...rowsByUser.values()];
 }
 
 export async function getGuildLevelEntries(client, guildId) {
@@ -344,7 +363,9 @@ export async function getGuildLevelEntries(client, guildId) {
       data.totalXp > 0 ||
       data.level > 0 ||
       data.weeklyXp > 0 ||
-      data.monthlyXp > 0
+      data.monthlyXp > 0 ||
+      data.reactionCount > 0 ||
+      data.voiceTimeSeconds > 0
   );
 }
 
