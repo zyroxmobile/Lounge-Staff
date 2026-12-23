@@ -12,6 +12,7 @@ const configuredTables = {
     welcome_configs: 'welcome_configs',
     leveling_configs: 'leveling_configs',
     user_levels: 'user_levels',
+    leveling_activity_stats: 'leveling_activity_stats',
     economy: 'economy',
     invite_tracking: 'invite_tracking',
     application_roles: 'application_roles',
@@ -31,6 +32,7 @@ const allowedTableIdentifiers = new Set([
     'welcome_configs',
     'leveling_configs',
     'user_levels',
+    'leveling_activity_stats',
     'economy',
     'invite_tracking',
     'application_roles',
@@ -104,9 +106,9 @@ export function resolvePostgresPoolConfig() {
 
 export const pgConfig = {
     url: process.env.POSTGRES_URL || process.env.DATABASE_URL || DEFAULT_POSTGRES_URL,
-    
+
     options: {
-        
+
         host: process.env.POSTGRES_HOST || 'localhost',
         port: parseInt(process.env.POSTGRES_PORT) || 5432,
         database: process.env.POSTGRES_DB || 'titanbot',
@@ -128,63 +130,63 @@ export const pgConfig = {
         backoffBase: parseInt(process.env.POSTGRES_BACKOFF_BASE) || 100,
         backoffMultiplier: parseInt(process.env.POSTGRES_BACKOFF_MULTIPLIER) || 2,
     },
-    
+
     tables: validatedTables,
-    
+
     defaultTTL: {
         userSession: 86400,
-        
+
         temp: 3600,
-        
+
         cache: 1800,
-        
+
         guildConfig: null,
-        
+
         economy: null,
-        
+
         leveling: null,
-        
+
         giveaway: null,
-        
+
         ticket: 604800,
-        
+
         afk: 86400,
-        
+
         welcome: null,
-        
+
         birthday: null,
     },
-    
+
     features: {
         pooling: true,
         ssl: process.env.NODE_ENV === 'production',
-        
+
         metrics: true,
-        
+
         debug: process.env.NODE_ENV === 'development',
-        
+
         autoCreateTables: true,
-        
+
         autoMigrate: process.env.AUTO_MIGRATE !== 'false',
     },
-    
+
     healthCheck: {
         enabled: true,
-        
+
         interval: 30000,
-        
+
         maxFailures: 3,
-        
+
         query: 'SELECT 1',
     },
-    
+
     migration: {
         enabled: true,
-        
+
         table: 'schema_migrations',
-        
+
         directory: 'database/migrations',
-        
+
         rollbackOnFailure: false,
 
         expectedVersion: EXPECTED_SCHEMA_VERSION,
