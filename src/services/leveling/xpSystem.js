@@ -251,8 +251,8 @@ export async function sendPeriodTop10Highlight(
     .setTitle(`🏆 ${isMonthly ? 'Monthly' : 'Weekly'} XP Highlights`)
     .setDescription(
       enrichedRows.length > 0
-        ? `A big congratulations to everyone in this cycle's Top 10! Your activity has earned you a place among the server's most active members. Keep it up, and we'll see who climbs the rankings next ${isMonthly ? 'month' : 'week'}.`
-        : `No ${periodTitle} has been recorded this cycle. The next leaderboard is yours to shape!`
+        ? `A big congratulations to everyone in this cycle’s Top 10! Your activity has earned you a place among the server’s most active members. Keep it up, and let’s see who climbs the rankings next ${isMonthly ? 'month' : 'week'}!`
+        : `There are no ${periodTitle} rankings to show this cycle. There’s always a new opportunity to climb the leaderboard!`
     )
     .setTimestamp();
 
@@ -297,43 +297,40 @@ const WEEKLY_XP_PRIZES = [
 
 async function awardWeeklyTopNine(client, guild, resetIso) {
   const state = await getPeriodResetState(client, guild.id);
-
   if (state.weeklyRewards === resetIso) return;
 
-  // Mark first to prevent duplicate awards if the process restarts mid-cycle.
-  await setPeriodResetState(client, guild.id, {
-    ...state,
-    weeklyRewards: resetIso,
-  });
-
   const entries = await getGuildLevelEntries(client, guild.id);
-
-  const rankedEntries = entries
-    .filter(
-      (entry) =>
-        entry.userId !== guild.ownerId &&
-        Number(entry.weeklyXp) > 0
-    )
-    .sort(
-      (a, b) =>
-        (Number(b.weeklyXp) || 0) -
-        (Number(a.weeklyXp) || 0)
+  const ranked = [...entries]
+    .filter((entry) => entry.userId !== guild.ownerId)
+    .filter((entry) => Number(entry.weeklyXp) > 0)
+    .sort((a, b) =>
+      (Number(b.weeklyXp) || 0) - (Number(a.weeklyXp) || 0)
     );
 
-  const lines = [];
-  let totalAwarded = 0;
-
-  for (const winner of rankedEntries) {
-    if (lines.length >= WEEKLY_XP_PRIZES.length) break;
-
-    const index = lines.length;
-    const amount = WEEKLY_XP_PRIZES[index];
+  const winners = [];
+  for (const entry of ranked) {
+    if (winners.length >= WEEKLY_XP_PRIZES.length) break;
 
     const member =
-      guild.members.cache.get(winner.userId) ||
-      await guild.members.fetch(winner.userId).catch(() => null);
+      guild.members.cache.get(entry.userId) ||
+      await guild.members.fetch(entry.userId).catch(() => null);
 
     if (!member || member.user?.bot) continue;
+
+    winners.push({
+      entry,
+      member,
+      amount: WEEKLY_XP_PRIZES[winners.length],
+    });
+  }
+
+  let totalAwarded = 0;
+  const lines = [];
+  const medals = ['🥇', '🥈', '🥉'];
+  const suffixes = ['st', 'nd', 'rd'];
+
+  for (let index = 0; index < winners.length; index += 1) {
+    const { member, amount } = winners[index];
 
     await addXp(client, guild, member, amount, {
       source: 'admin',
@@ -342,35 +339,45 @@ async function awardWeeklyTopNine(client, guild, resetIso) {
     });
 
     totalAwarded += amount;
-
-    const medals = ['🥇', '🥈', '🥉'];
-    const place = medals[index] || '🔹';
+    const place = index + 1;
+    const suffix = suffixes[index] || 'th';
+    const medal = medals[index] || '🔹';
 
     lines.push(
-      `${place} **${index + 1}${['st', 'nd', 'rd'][index] || 'th'} Place:** <@${winner.userId}> — **${amount.toLocaleString()} XP Bonus**`
+      `${medal} **${place}${suffix} Place:** ${member} — **${amount.toLocaleString()} XP Bonus**`
     );
   }
 
+  // Persist the reward marker after all bonus awards have completed.
+  await setPeriodResetState(client, guild.id, {
+    ...state,
+    weeklyRewards: resetIso,
+  });
+
   const config = await getLevelingConfig(client, guild.id);
   const channel = resolveHighlightChannel(guild, config);
-
   if (!channel) return;
 
   const embed = new EmbedBuilder()
     .setColor(EMERALD_COLOR)
     .setTitle('🏆 Weekly Leaderboard — Community Winners!')
     .setDescription([
-      'Another week, another leaderboard! Congratulations to our Top 9 community members for earning their places among this week\'s most active members.',
+      'Another week, another leaderboard! Congratulations to our Top 9 community members. Your activity has earned you a place among this week’s winners!',
       '',
       ...lines,
       '',
-      `✨ **${totalAwarded.toLocaleString()} XP** in bonus rewards has been credited to this week's winners!`,
+      `✨ **${totalAwarded.toLocaleString()} bonus XP** has been credited directly to this week’s winners.`,
       '',
-      'Thank you to everyone who took part and kept the community active. The weekly leaderboard has now reset — good luck this week!',
+      'Thank you to everyone who took part and kept the community active. The weekly leaderboard has now reset — good luck in the new week!',
     ].join('\n'))
     .setTimestamp();
 
-  await channel.send({ embeds: [embed] });
+  await channel.send({ embeds: [embed] }).catch((error) => {
+    logger.error(
+      `Failed to send weekly XP rewards announcement in guild ${guild.id}:`,
+      error
+    );
+  });
 }
 
 async function runScheduledPeriodCycle(
@@ -417,15 +424,6 @@ async function runScheduledPeriodCycle(
       ...state,
       [`${period}Highlight`]: resetIso,
     });
-
-    if (period === 'weekly') {
-      await awardWeeklyTopNine(client, guild, resetIso).catch((error) => {
-        logger.error(
-          `Error awarding weekly XP prizes for guild ${guild.id}:`,
-          error
-        );
-      });
-    }
   }
 
   const remainingMs = resetTimestampMs - Date.now();
@@ -439,6 +437,19 @@ async function runScheduledPeriodCycle(
   logger.info(
     `Executing scheduled ${label} reset at ${new Date().toISOString()}`
   );
+
+  // Award weekly prizes from the completed week's earned-XP standings before
+  // the weekly counters are cleared.
+  if (period === 'weekly') {
+    for (const [, guild] of client.guilds.cache) {
+      await awardWeeklyTopNine(client, guild, resetIso).catch((error) => {
+        logger.error(
+          `Error awarding weekly XP prizes for guild ${guild.id}:`,
+          error
+        );
+      });
+    }
+  }
 
   for (const [, guild] of client.guilds.cache) {
     const state = await getPeriodResetState(client, guild.id);
@@ -687,9 +698,10 @@ export const addXp = wrapServiceBoundary(
             next.xp += finalXp;
             next.totalXp += finalXp;
 
-            // Period leaderboards track earned XP only. Administrative
-            // /xpadd awards must never inflate weekly or monthly activity.
-            if (source !== 'admin' && source !== 'manual') {
+            // Weekly and monthly leaderboards measure earned activity only.
+            // Manual/admin awards still affect total XP and levels, but are
+            // excluded from period activity totals and highlights.
+            if (['message', 'voice', 'reaction'].includes(source)) {
               next.weeklyXp =
                 (Number(next.weeklyXp) || 0) + finalXp;
 
