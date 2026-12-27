@@ -248,11 +248,9 @@ export async function sendPeriodTop10Highlight(
 
   const embed = new EmbedBuilder()
     .setColor(EMERALD_COLOR)
-    .setTitle(`🏆 ${isMonthly ? 'Monthly' : 'Weekly'} XP Highlights`)
+    .setTitle(`🏆 Top 10 ${periodTitle} Highlight`)
     .setDescription(
-      enrichedRows.length > 0
-        ? `A big congratulations to everyone in this cycle’s Top 10! Your activity has earned you a place among the server’s most active members. Keep it up, and let’s see who climbs the rankings next ${isMonthly ? 'month' : 'week'}!`
-        : `There are no ${periodTitle} rankings to show this cycle. There’s always a new opportunity to climb the leaderboard!`
+      `Top 10 members ranked by XP earned through messages, reactions, and voice activity this cycle.`
     )
     .setTimestamp();
 
@@ -281,103 +279,6 @@ export async function sendPeriodTop10Highlight(
       );
     });
   }
-}
-
-const WEEKLY_XP_PRIZES = [
-  65000,
-  40000,
-  25000,
-  15000,
-  15000,
-  10000,
-  10000,
-  10000,
-  10000,
-];
-
-async function awardWeeklyTopNine(client, guild, resetIso) {
-  const state = await getPeriodResetState(client, guild.id);
-  if (state.weeklyRewards === resetIso) return;
-
-  const entries = await getGuildLevelEntries(client, guild.id);
-  const ranked = [...entries]
-    .filter((entry) => entry.userId !== guild.ownerId)
-    .filter((entry) => Number(entry.weeklyXp) > 0)
-    .sort((a, b) =>
-      (Number(b.weeklyXp) || 0) - (Number(a.weeklyXp) || 0)
-    );
-
-  const winners = [];
-  for (const entry of ranked) {
-    if (winners.length >= WEEKLY_XP_PRIZES.length) break;
-
-    const member =
-      guild.members.cache.get(entry.userId) ||
-      await guild.members.fetch(entry.userId).catch(() => null);
-
-    if (!member || member.user?.bot) continue;
-
-    winners.push({
-      entry,
-      member,
-      amount: WEEKLY_XP_PRIZES[winners.length],
-    });
-  }
-
-  let totalAwarded = 0;
-  const lines = [];
-  const medals = ['🥇', '🥈', '🥉'];
-  const suffixes = ['st', 'nd', 'rd'];
-
-  for (let index = 0; index < winners.length; index += 1) {
-    const { member, amount } = winners[index];
-
-    await addXp(client, guild, member, amount, {
-      source: 'admin',
-      skipPipeline: true,
-      announce: false,
-    });
-
-    totalAwarded += amount;
-    const place = index + 1;
-    const suffix = suffixes[index] || 'th';
-    const medal = medals[index] || '🔹';
-
-    lines.push(
-      `${medal} **${place}${suffix} Place:** ${member} — **${amount.toLocaleString()} XP Bonus**`
-    );
-  }
-
-  // Persist the reward marker after all bonus awards have completed.
-  await setPeriodResetState(client, guild.id, {
-    ...state,
-    weeklyRewards: resetIso,
-  });
-
-  const config = await getLevelingConfig(client, guild.id);
-  const channel = resolveHighlightChannel(guild, config);
-  if (!channel) return;
-
-  const embed = new EmbedBuilder()
-    .setColor(EMERALD_COLOR)
-    .setTitle('🏆 Weekly Leaderboard — Community Winners!')
-    .setDescription([
-      'Another week, another leaderboard! Congratulations to our Top 9 community members. Your activity has earned you a place among this week’s winners!',
-      '',
-      ...lines,
-      '',
-      `✨ **${totalAwarded.toLocaleString()} bonus XP** has been credited directly to this week’s winners.`,
-      '',
-      'Thank you to everyone who took part and kept the community active. The weekly leaderboard has now reset — good luck in the new week!',
-    ].join('\n'))
-    .setTimestamp();
-
-  await channel.send({ embeds: [embed] }).catch((error) => {
-    logger.error(
-      `Failed to send weekly XP rewards announcement in guild ${guild.id}:`,
-      error
-    );
-  });
 }
 
 async function runScheduledPeriodCycle(
@@ -437,19 +338,6 @@ async function runScheduledPeriodCycle(
   logger.info(
     `Executing scheduled ${label} reset at ${new Date().toISOString()}`
   );
-
-  // Award weekly prizes from the completed week's earned-XP standings before
-  // the weekly counters are cleared.
-  if (period === 'weekly') {
-    for (const [, guild] of client.guilds.cache) {
-      await awardWeeklyTopNine(client, guild, resetIso).catch((error) => {
-        logger.error(
-          `Error awarding weekly XP prizes for guild ${guild.id}:`,
-          error
-        );
-      });
-    }
-  }
 
   for (const [, guild] of client.guilds.cache) {
     const state = await getPeriodResetState(client, guild.id);
@@ -622,6 +510,12 @@ export const addXp = wrapServiceBoundary(
 
         const source = options.source || 'message';
 
+        const countsTowardPeriodLeaderboard = [
+          'message',
+          'reaction',
+          'voice',
+        ].includes(source);
+
         const pipelineResult =
           options.skipPipeline === true
             ? {
@@ -698,10 +592,9 @@ export const addXp = wrapServiceBoundary(
             next.xp += finalXp;
             next.totalXp += finalXp;
 
-            // Weekly and monthly leaderboards measure earned activity only.
-            // Manual/admin awards still affect total XP and levels, but are
-            // excluded from period activity totals and highlights.
-            if (['message', 'voice', 'reaction'].includes(source)) {
+            // Period leaderboards track earned activity XP only.
+            // Manual XP changes must not affect weekly or monthly totals.
+            if (countsTowardPeriodLeaderboard) {
               next.weeklyXp =
                 (Number(next.weeklyXp) || 0) + finalXp;
 
