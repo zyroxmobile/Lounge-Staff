@@ -1,8 +1,8 @@
+
 import { Events } from 'discord.js';
 import { logger } from '../utils/logger.js';
 import {
   getLevelingConfig,
-  getUserLevelData,
 } from '../services/leveling/leveling.js';
 import { addXp } from '../services/leveling/xpSystem.js';
 import { checkRateLimit } from '../utils/rateLimiter.js';
@@ -31,12 +31,6 @@ import {
 } from '../utils/abuseProtection.js';
 import { createEmbed } from '../utils/embeds.js';
 import { isCommandEnabled } from '../services/commandAccessService.js';
-import {
-  getCountingGameConfig,
-  saveCountingGameConfig,
-  isValidCountingMessage,
-  recordCorrectCount,
-} from '../services/countingGameService.js';
 
 const MESSAGE_XP_RATE_LIMIT_ATTEMPTS = 12;
 const MESSAGE_XP_RATE_LIMIT_WINDOW_MS = 10000;
@@ -51,13 +45,6 @@ export default {
       logger.debug(
         `Message received from ${message.author.tag}: ${message.content}`
       );
-
-      const countingProcessed = await handleCountingGame(
-        message,
-        client
-      );
-
-      if (countingProcessed) return;
 
       await handlePrefixCommand(message, client);
       await handleLeveling(message, client);
@@ -79,23 +66,7 @@ async function handlePrefixCommand(message, client) {
 
     if (!parsed) return;
 
-    let { commandName, args } = parsed;
-
-    const musicPrefixShortcut = commandName.toLowerCase();
-
-    const MUSIC_PREFIX_SHORTCUTS = new Set([
-      'leave',
-      'pause',
-      'resume',
-      'skip',
-      'stop',
-      'volume',
-    ]);
-
-    if (MUSIC_PREFIX_SHORTCUTS.has(musicPrefixShortcut)) {
-      commandName = 'music';
-      args = [musicPrefixShortcut, ...args];
-    }
+    const { commandName, args } = parsed;
 
     logger.info(
       `Prefix command detected: ${commandName}, args: ${args.join(', ')}`
@@ -234,66 +205,6 @@ async function handlePrefixCommand(message, client) {
     );
   } catch (error) {
     logger.error('Error handling prefix command:', error);
-  }
-}
-
-async function handleCountingGame(message, client) {
-  try {
-    const config = await getCountingGameConfig(
-      client,
-      message.guild.id
-    );
-
-    if (
-      !config.enabled ||
-      !config.channelId ||
-      message.channel.id !== config.channelId
-    ) {
-      return false;
-    }
-
-    const content = message.content.trim();
-    const validCount = isValidCountingMessage(content, config);
-
-    const invalidAttempt =
-      !validCount ||
-      message.author.id === config.lastUserId;
-
-    if (invalidAttempt) {
-      await message.delete().catch(() => {});
-
-      await saveCountingGameConfig(
-        client,
-        message.guild.id,
-        {
-          ...config,
-          nextNumber: 1,
-          lastUserId: null,
-          currentStreak: 0,
-        }
-      );
-
-      const failureMessage = await message.channel.send(
-        `❌ Count broken by <@${message.author.id}>. The sequence has been reset to **1**.`
-      );
-
-      setTimeout(() => {
-        failureMessage.delete().catch(() => {});
-      }, 10000);
-
-      return true;
-    }
-
-    await recordCorrectCount(
-      client,
-      message.guild.id,
-      message.author.id
-    );
-
-    return true;
-  } catch (error) {
-    logger.error('Error handling counting game:', error);
-    return false;
   }
 }
 
