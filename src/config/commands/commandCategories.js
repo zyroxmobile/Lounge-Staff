@@ -1,31 +1,21 @@
+
 /**
  * Command category metadata for the command access manager.
+ * Only retained command categories are listed here.
  */
 
 export const CATEGORY_ICONS = {
-  Birthday: '🎂',
-  Community: '👥',
   Core: 'ℹ️',
   Economy: '💰',
-  Fun: '🎮',
-  Giveaway: '🎉',
-  JoinToCreate: '🔌',
   Leveling: '📊',
-  Logging: '📝',
-  Moderation: '🛡️',
-  Music: '🎵',
-  Reaction_roles: '🎭',
-  Search: '🔍',
-  ServerStats: '📈',
-  Ticket: '🎫',
-  Tools: '🛠️',
   Utility: '🔧',
-  Verification: '✅',
-  Welcome: '👋',
 };
 
 /** Commands that always stay available so admins can recover access. */
-export const PROTECTED_COMMANDS = new Set(['commands', 'configwizard']);
+export const PROTECTED_COMMANDS = new Set([
+  'commands',
+  'configwizard',
+]);
 
 export function normalizeCategoryKey(category) {
   return String(category || '')
@@ -42,5 +32,7 @@ export function formatCategoryName(rawCategory) {
 }
 
 export function getCategoryIcon(category) {
-  return CATEGORY_ICONS[category] || CATEGORY_ICONS[formatCategoryName(category)] || '📁';
+  return CATEGORY_ICONS[category]
+    || CATEGORY_ICONS[formatCategoryName(category)]
+    || '📁';
 }
