@@ -1,152 +1,108 @@
+
 /**
  * Command Aliases Configuration
- * Maps shortened command names to their full command names
+ * Contains aliases only for retained Core, Economy, and Leveling commands.
  */
 
 export const commandAliases = {
-    'bal': 'balance',
-    'money': 'balance',
-    'cash': 'balance',
+    // Core
+    ping: 'ping',
+    p: 'ping',
+    help: 'help',
+    h: 'help',
+    info: 'help',
+    commands: 'commands',
+    cmds: 'commands',
 
-    'dep': 'deposit',
-    'with': 'withdraw',
-    'work': 'work',
-    'daily': 'daily',
-    'gamble': 'gamble',
-    'bet': 'gamble',
-    'rob': 'rob',
-    'crime': 'crime',
-    'pay': 'pay',
-    'give': 'pay',
-    'send': 'pay',
+    // Economy
+    bal: 'balance',
+    money: 'balance',
+    cash: 'balance',
 
-    'ping': 'ping',
-    'help': 'help',
-    'h': 'help',
-    'info': 'help',
+    dep: 'deposit',
+    with: 'withdraw',
 
-    'ban': 'ban',
-    'kick': 'kick',
-    'mute': 'timeout',
-    'warn': 'warn',
-    'clear': 'purge',
-    'purge': 'purge',
-    'untimeout': 'untimeout',
-    'unmute': 'untimeout',
+    work: 'work',
+    daily: 'daily',
+    beg: 'beg',
 
-    'rank': 'rank',
-    'lvl': 'rank',
-    'xp': 'rank',
-    'leaderboard': 'leaderboard',
-    'lb': 'leaderboard',
-    'top': 'leaderboard',
+    gamble: 'gamble',
+    bet: 'gamble',
 
-    'shop': 'shop',
-    'buy': 'buy',
-    'inventory': 'inventory',
-    'inv': 'inventory',
-    'items': 'inventory',
+    pay: 'pay',
+    give: 'pay',
+    send: 'pay',
 
-    'user': 'userinfo',
-    'avatar': 'avatar',
-    'pfp': 'avatar',
-    'icon': 'avatar',
+    shop: 'shop',
+    buy: 'buy',
+    inventory: 'inventory',
+    inv: 'inventory',
+    items: 'inventory',
 
-    'bd': 'birthday',
-    'bday': 'birthday',
-    'b': 'birthday',
+    fish: 'fish',
+    heist: 'heist',
+    mine: 'mine',
+    scavenge: 'scavenge',
 
-    'flip': 'flip',
-    'coin': 'flip',
-    'roll': 'roll',
-    'dice': 'roll',
-    'fight': 'fight',
+    eleaderboard: 'eleaderboard',
+    elb: 'eleaderboard',
 
-    'gcreate': 'gcreate',
-    'gstart': 'gcreate',
-    'gend': 'gend',
-    'gstop': 'gend',
-    'gdelete': 'gdelete',
-    'greroll': 'greroll',
-    'groll': 'greroll',
+    // Leveling
+    rank: 'rank',
+    lvl: 'rank',
+    xp: 'rank',
 
-    'ticket': 'ticket',
-    't': 'ticket',
-    'new': 'ticket',
+    leaderboard: 'leaderboard',
+    lb: 'leaderboard',
+    top: 'leaderboard',
 
-    'ver': 'verify',
-    'vadmin': 'verification',
-    'av': 'autoverify',
-
-    'welcome': 'welcome',
-    'greet': 'greet',
-    'goodbye': 'goodbye',
-    'autorole': 'autorole',
-
-    'calc': 'calculate',
-    'math': 'calculate',
-    'weather': 'weather',
-    'todo': 'todo',
-    'report': 'report',
-    'userinfo': 'userinfo',
-    'whois': 'userinfo',
-    'ui': 'userinfo',
-
-    'serverstats': 'serverstats',
-    'ss': 'serverstats',
-    'sstats': 'serverstats',
-
-    'rr': 'reactroles',
-    'reactionroles': 'reactroles',
-
-    'jtc': 'jointocreate',
-    'jointocreate': 'jointocreate',
-
-    'np': 'nowplaying',
-    'now': 'nowplaying',
+    level: 'level',
+    levelset: 'levelset',
+    xpadd: 'xpadd',
+    xpremove: 'xpremove',
 };
 
 export const subcommandAliases = {
-    'l': 'list',
-    'ls': 'list',
-    's': 'set',
-    'i': 'info',
-    'r': 'remove',
-    'rm': 'remove',
-    'del': 'remove',
-    'n': 'next',
-    'sc': 'setchannel',
+    l: 'list',
+    ls: 'list',
+    s: 'set',
+    i: 'info',
+    r: 'remove',
+    rm: 'remove',
+    del: 'remove',
+    n: 'next',
+    sc: 'setchannel',
 
-    'a': 'add',
-    'c': 'complete',
-    'done': 'complete',
-    'd': 'complete',
+    a: 'add',
+    c: 'complete',
+    done: 'complete',
+    d: 'complete',
 
-    'start': 'create',
-    'stop': 'end',
-    'roll': 'reroll',
-
-    'add': 'add',
-    'remove': 'remove',
-    'list': 'list',
+    add: 'add',
+    remove: 'remove',
+    list: 'list',
 };
 
 /**
- * Resolve a command alias to its full command name
- * @param {string} commandName - The command name (could be an alias)
- * @returns {string} - The full command name, or the original if not an alias
+ * Resolve a command alias to its full command name.
+ * @param {string} commandName
+ * @returns {string}
  */
 export function resolveCommandAlias(commandName) {
+    if (typeof commandName !== 'string') return commandName;
+
     const normalized = commandName.toLowerCase();
     return commandAliases[normalized] || commandName;
 }
 
 /**
- * Resolve a subcommand alias to its full subcommand name
- * @param {string} subcommandName - The subcommand name (could be an alias)
- * @returns {string} - The full subcommand name, or the original if not an alias
+ * Resolve a subcommand alias to its full subcommand name.
+ * @param {string} subcommandName
+ * @returns {string}
  */
 export function resolveSubcommandAlias(subcommandName) {
+    if (typeof subcommandName !== 'string') return subcommandName;
+
     const normalized = subcommandName.toLowerCase();
     return subcommandAliases[normalized] || subcommandName;
 }
