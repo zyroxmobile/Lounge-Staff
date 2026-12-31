@@ -1,7 +1,7 @@
 
 /**
  * Command Aliases Configuration
- * Contains aliases only for retained Core, Economy, and Leveling commands.
+ * Contains aliases for retained Core, Economy, and Leveling commands.
  */
 
 export const commandAliases = {
@@ -25,9 +25,6 @@ export const commandAliases = {
     work: 'work',
     daily: 'daily',
     beg: 'beg',
-
-    gamble: 'gamble',
-    bet: 'gamble',
 
     pay: 'pay',
     give: 'pay',
