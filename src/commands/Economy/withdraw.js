@@ -1,7 +1,13 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { successEmbed } from '../../utils/embeds.js';
-import { getEconomyData, setEconomyData, formatCurrency } from '../../utils/economy.js';
-import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
+import { formatCurrency } from '../../utils/economy.js';
+import { getOrCreateEconomyAccount } from '../../services/economyAccountService.js';
+import { withdrawFunds } from '../../services/economyTransactionService.js';
+import {
+    withErrorHandling,
+    createError,
+    ErrorTypes,
+} from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
 export default {
@@ -24,32 +30,42 @@ export default {
         const guildId = interaction.guildId;
         const amountInput = interaction.options.getInteger('amount');
 
-        const userData = await getEconomyData(client, guildId, userId);
-        if (!userData) {
-            throw createError(
-                'Failed to load economy data',
-                ErrorTypes.DATABASE,
-                'Failed to load your economy data. Please try again later.',
-                { userId, guildId }
-            );
-        }
+        const account = await getOrCreateEconomyAccount(
+            client,
+            guildId,
+            userId
+        );
 
-        const currentBank = userData.bank || 0;
-        if (currentBank <= 0) {
+        if (account.bankBalance <= 0) {
             throw createError(
                 'Empty bank account',
                 ErrorTypes.VALIDATION,
                 'Your bank account has no Crystals to withdraw.',
-                { userId, bankBalance: currentBank }
+                {
+                    userId,
+                    bankBalance: account.bankBalance,
+                }
             );
         }
 
-        const withdrawAmount = Math.min(amountInput, currentBank);
+        const withdrawAmount = Math.min(
+            amountInput,
+            account.bankBalance
+        );
 
-        userData.wallet = (userData.wallet || 0) + withdrawAmount;
-        userData.bank = currentBank - withdrawAmount;
+        await withdrawFunds(
+            client,
+            guildId,
+            userId,
+            withdrawAmount,
+            `withdraw:${interaction.id}`
+        );
 
-        await setEconomyData(client, guildId, userId, userData);
+        const updatedAccount = await getOrCreateEconomyAccount(
+            client,
+            guildId,
+            userId
+        );
 
         const embed = successEmbed(
             '💸 Withdrawal Successful',
@@ -57,16 +73,16 @@ export default {
         ).addFields(
             {
                 name: 'New Pouch Balance',
-                value: formatCurrency(userData.wallet),
+                value: formatCurrency(updatedAccount.pouchBalance),
                 inline: true,
             },
             {
                 name: 'New Bank Balance',
-                value: formatCurrency(userData.bank),
+                value: formatCurrency(updatedAccount.bankBalance),
                 inline: true,
             }
         );
 
         await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
-    }, { command: 'withdraw' })
+    }, { command: 'withdraw' }),
 };
