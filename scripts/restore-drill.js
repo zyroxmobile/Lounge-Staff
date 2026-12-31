@@ -15,61 +15,104 @@ const { Pool } = pg;
 function parseArgs(argv) {
   const args = {};
 
-  for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index];
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith('--')) continue;
 
-    if (!token.startsWith('--')) {
-      continue;
-    }
+    const separator = token.indexOf('=');
 
-    const separatorIndex = token.indexOf('=');
-
-    if (separatorIndex !== -1) {
-      args[token.slice(2, separatorIndex)] = token.slice(separatorIndex + 1);
+    if (separator !== -1) {
+      args[token.slice(2, separator)] = token.slice(separator + 1);
       continue;
     }
 
     const key = token.slice(2);
-    const nextToken = argv[index + 1];
+    const next = argv[i + 1];
 
-    if (!nextToken || nextToken.startsWith('--')) {
+    if (!next || next.startsWith('--')) {
       args[key] = true;
-      continue;
+    } else {
+      args[key] = next;
+      i += 1;
     }
-
-    args[key] = nextToken;
-    index += 1;
   }
 
   return args;
 }
 
-function ensureCommand(command) {
-  const result = spawnSync(command, ['--version'], {
-    encoding: 'utf8',
-    stdio: 'pipe',
-    shell: process.platform === 'win32'
-  });
+function resolveSslMode(databaseUrl) {
+  const explicit = process.env.POSTGRES_SSL?.toLowerCase();
 
-  if (result.error || result.status !== 0) {
-    throw new Error(
-      `${command} is required but could not be executed. Make sure PostgreSQL command-line tools are installed and available in PATH.`
-    );
+  if (explicit === 'false' || explicit === '0') return 'disable';
+  if (explicit === 'true' || explicit === '1') return 'require';
+
+  try {
+    const mode = new URL(databaseUrl).searchParams.get('sslmode');
+    if (mode && ['disable', 'allow', 'prefer', 'require', 'verify-ca', 'verify-full'].includes(mode)) {
+      return mode;
+    }
+  } catch {
+    // URL validation is handled separately.
   }
+
+  if (process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PROJECT_ID) {
+    return 'require';
+  }
+
+  return process.env.NODE_ENV === 'production' ? 'require' : 'disable';
 }
 
-function createTimestamp() {
-  const now = new Date();
-  const pad = (value) => String(value).padStart(2, '0');
+function resolveSourceDatabaseUrl() {
+  const configuredUrl = String(
+    process.env.POSTGRES_URL || process.env.DATABASE_URL || ''
+  ).trim();
 
-  return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
+  if (configuredUrl) {
+    let parsed;
+
+    try {
+      parsed = new URL(configuredUrl);
+    } catch {
+      throw new Error('The configured PostgreSQL database URL is invalid.');
+    }
+
+    if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) {
+      throw new Error('The database URL must use PostgreSQL.');
+    }
+
+    return configuredUrl;
+  }
+
+  const parsed = new URL('postgresql://localhost');
+  parsed.hostname = process.env.POSTGRES_HOST || 'localhost';
+  parsed.port = process.env.POSTGRES_PORT || '5432';
+  parsed.pathname = `/${process.env.POSTGRES_DB || 'titanbot'}`;
+  parsed.username = process.env.POSTGRES_USER || 'postgres';
+  parsed.password = process.env.POSTGRES_PASSWORD || '';
+
+  return parsed.toString();
 }
 
-function runCommand(command, args) {
+function databaseUrlForName(sourceUrl, databaseName) {
+  const parsed = new URL(sourceUrl);
+  parsed.pathname = `/${databaseName}`;
+  return parsed.toString();
+}
+
+function quoteGeneratedIdentifier(identifier) {
+  if (!/^[a-zA-Z0-9_]+$/.test(identifier)) {
+    throw new Error('Invalid generated database identifier.');
+  }
+
+  return `"${identifier}"`;
+}
+
+function runCommand(command, args, env) {
   const result = spawnSync(command, args, {
     encoding: 'utf8',
     stdio: 'pipe',
-    shell: process.platform === 'win32'
+    shell: process.platform === 'win32',
+    env
   });
 
   if (result.error) {
@@ -88,17 +131,13 @@ function runCommand(command, args) {
 }
 
 async function pruneBackups(backupDir, retentionDays) {
-  if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
-    return;
-  }
+  if (!Number.isFinite(retentionDays) || retentionDays <= 0) return;
 
   const entries = await readdir(backupDir, { withFileTypes: true });
-  const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+  const cutoff = Date.now() - retentionDays * 86400000;
 
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.dump')) {
-      continue;
-    }
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.dump')) continue;
 
     const fullPath = path.join(backupDir, entry.name);
     const fileStats = await stat(fullPath);
@@ -109,95 +148,54 @@ async function pruneBackups(backupDir, retentionDays) {
   }
 }
 
-function getSourceDatabaseUrl() {
-  const databaseUrl = String(
-    process.env.POSTGRES_URL || process.env.DATABASE_URL || ''
-  ).trim();
+function createTimestamp() {
+  const now = new Date();
+  const pad = (value) => String(value).padStart(2, '0');
 
-  if (!databaseUrl) {
-    throw new Error(
-      'Missing database URL. Set POSTGRES_URL or DATABASE_URL.'
-    );
-  }
-
-  let parsed;
-
-  try {
-    parsed = new URL(databaseUrl);
-  } catch {
-    throw new Error('The configured PostgreSQL database URL is invalid.');
-  }
-
-  if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) {
-    throw new Error('The database URL must use PostgreSQL.');
-  }
-
-  return databaseUrl;
-}
-
-function buildDatabaseUrlWithName(databaseUrl, databaseName) {
-  const parsed = new URL(databaseUrl);
-  parsed.pathname = `/${databaseName}`;
-  return parsed.toString();
-}
-
-function quoteGeneratedIdentifier(identifier) {
-  if (!/^[a-zA-Z0-9_]+$/.test(identifier)) {
-    throw new Error('Invalid generated database identifier.');
-  }
-
-  return `"${identifier}"`;
+  return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
 }
 
 async function run() {
   const args = parseArgs(process.argv.slice(2));
-  const sourceDatabaseUrl = getSourceDatabaseUrl();
+  const sourceUrl = resolveSourceDatabaseUrl();
 
-  const keepDrillDatabase =
-    args['keep-db'] === true || args['keep-db'] === 'true';
+  const env = {
+    ...process.env,
+    PGSSLMODE: resolveSslMode(sourceUrl)
+  };
+
+  const keepDatabase = args['keep-db'] === true || args['keep-db'] === 'true';
 
   const retentionDays = Number.parseInt(
-    args['retention-days'] ||
-      process.env.BACKUP_RETENTION_DAYS ||
-      '14',
+    args['retention-days'] || process.env.BACKUP_RETENTION_DAYS || '14',
     10
   );
 
   const backupDir = path.resolve(
-    args['backup-dir'] ||
-      process.env.BACKUP_DIR ||
-      path.join(process.cwd(), 'backups')
+    args['backup-dir'] || process.env.BACKUP_DIR || path.join(process.cwd(), 'backups')
   );
 
-  ensureCommand('pg_dump');
-  ensureCommand('pg_restore');
-
   await mkdir(backupDir, { recursive: true });
+
+  runCommand('pg_dump', ['--version'], env);
+  runCommand('pg_restore', ['--version'], env);
 
   const stamp = createTimestamp();
   const backupPath = path.join(backupDir, `restore-drill-${stamp}.dump`);
   const drillDatabaseName = `titanbot_restore_drill_${stamp}`;
 
-  const maintenanceUrl = buildDatabaseUrlWithName(
-    sourceDatabaseUrl,
-    'postgres'
-  );
+  const maintenanceUrl = databaseUrlForName(sourceUrl, 'postgres');
+  const drillUrl = databaseUrlForName(sourceUrl, drillDatabaseName);
 
-  const drillDatabaseUrl = buildDatabaseUrlWithName(
-    sourceDatabaseUrl,
-    drillDatabaseName
-  );
-
-  const basePoolConfig = resolvePostgresPoolConfig();
-
+  const poolConfig = resolvePostgresPoolConfig();
   const maintenancePool = new Pool({
-    ...basePoolConfig,
+    ...poolConfig,
     connectionString: maintenanceUrl
   });
 
-  let drillDatabaseCreated = false;
+  let databaseCreated = false;
 
-  logger.info('Starting restore drill', {
+  logger.info('Starting PostgreSQL restore drill', {
     event: 'restore_drill.start',
     drillDatabaseName
   });
@@ -209,25 +207,24 @@ async function run() {
       '--no-privileges',
       '--file',
       backupPath,
-      sourceDatabaseUrl
-    ]);
+      sourceUrl
+    ], env);
 
     const backupStats = await stat(backupPath);
 
     if (!backupStats.isFile() || backupStats.size <= 0) {
-      throw new Error('Restore drill backup was not created correctly.');
+      throw new Error('Restore drill backup is missing or empty.');
     }
 
-    const createClient = await maintenancePool.connect();
+    const client = await maintenancePool.connect();
 
     try {
-      await createClient.query(
+      await client.query(
         `CREATE DATABASE ${quoteGeneratedIdentifier(drillDatabaseName)} TEMPLATE template0`
       );
-
-      drillDatabaseCreated = true;
+      databaseCreated = true;
     } finally {
-      createClient.release();
+      client.release();
     }
 
     runCommand('pg_restore', [
@@ -236,61 +233,56 @@ async function run() {
       '--if-exists',
       '--no-owner',
       '--no-privileges',
+      '--no-password',
       '--dbname',
-      drillDatabaseUrl,
+      drillUrl,
       backupPath
-    ]);
+    ], env);
 
-    const verifyPool = new Pool({
-      ...basePoolConfig,
-      connectionString: drillDatabaseUrl
+    const verificationPool = new Pool({
+      ...poolConfig,
+      connectionString: drillUrl
     });
 
     try {
-      const tableCount = await verifyPool.query(
-        `SELECT COUNT(*)::int AS value
+      const tableResult = await verificationPool.query(
+        `SELECT COUNT(*)::int AS count
          FROM information_schema.tables
          WHERE table_schema = 'public'`
       );
 
-      const migrationTableCount = await verifyPool.query(
-        `SELECT COUNT(*)::int AS value
+      if (Number(tableResult.rows[0]?.count || 0) <= 0) {
+        throw new Error('Restore drill failed: no public tables were restored.');
+      }
+
+      const migrationResult = await verificationPool.query(
+        `SELECT COUNT(*)::int AS count
          FROM information_schema.tables
          WHERE table_schema = 'public'
            AND table_name = 'schema_migrations'`
       );
 
-      if (Number(tableCount.rows[0]?.value || 0) <= 0) {
-        throw new Error(
-          'Restore drill verification failed: no public tables were restored.'
-        );
-      }
-
-      if (Number(migrationTableCount.rows[0]?.value || 0) <= 0) {
-        throw new Error(
-          'Restore drill verification failed: schema_migrations table is missing.'
-        );
+      if (Number(migrationResult.rows[0]?.count || 0) <= 0) {
+        throw new Error('Restore drill failed: schema_migrations is missing.');
       }
     } finally {
-      await verifyPool.end();
+      await verificationPool.end();
     }
 
-    logger.info('Restore drill completed successfully', {
+    logger.info('PostgreSQL restore drill completed successfully', {
       event: 'restore_drill.completed',
       drillDatabaseName,
       backupPath
     });
 
-    process.stdout.write(
-      `Restore drill completed successfully. Backup: ${backupPath}\n`
-    );
+    process.stdout.write(`Restore drill completed successfully: ${backupPath}\n`);
   } finally {
     try {
-      if (drillDatabaseCreated && !keepDrillDatabase) {
-        const dropClient = await maintenancePool.connect();
+      if (databaseCreated && !keepDatabase) {
+        const client = await maintenancePool.connect();
 
         try {
-          await dropClient.query(
+          await client.query(
             `SELECT pg_terminate_backend(pid)
              FROM pg_stat_activity
              WHERE datname = $1
@@ -298,11 +290,11 @@ async function run() {
             [drillDatabaseName]
           );
 
-          await dropClient.query(
+          await client.query(
             `DROP DATABASE IF EXISTS ${quoteGeneratedIdentifier(drillDatabaseName)}`
           );
         } finally {
-          dropClient.release();
+          client.release();
         }
       }
     } finally {
@@ -313,7 +305,7 @@ async function run() {
 }
 
 run().catch((error) => {
-  logger.error('Restore drill failed', {
+  logger.error('PostgreSQL restore drill failed', {
     event: 'restore_drill.failed',
     error: error.message
   });
