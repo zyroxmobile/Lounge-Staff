@@ -1,118 +1,100 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { createEmbed } from '../../utils/embeds.js';
-import { getEconomyData, setEconomyData, formatCurrency } from '../../utils/economy.js';
+import { formatCurrency } from '../../utils/economy.js';
+import { changeBalanceWithMetadata } from '../../services/economyTransactionService.js';
 import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
 const FISH_COOLDOWN = 45 * 60 * 1000;
-const BASE_MIN_REWARD = 300;
-const BASE_MAX_REWARD = 900;
-const FISHING_ROD_MULTIPLIER = 1.5;
-
 const FISH_TYPES = [
-    { name: 'Bass', emoji: '🐟', rarity: 'common' },
-    { name: 'Salmon', emoji: '🐟', rarity: 'common' },
-    { name: 'Trout', emoji: '🐟', rarity: 'common' },
-    { name: 'Tuna', emoji: '🐠', rarity: 'uncommon' },
-    { name: 'Swordfish', emoji: '🐠', rarity: 'uncommon' },
-    { name: 'Octopus', emoji: '🐙', rarity: 'rare' },
-    { name: 'Lobster', emoji: '🦞', rarity: 'rare' },
-    { name: 'Shark', emoji: '🦈', rarity: 'epic' },
-    { name: 'Whale', emoji: '🐋', rarity: 'legendary' },
+    { id: 'fish_bass', name: 'Bass', emoji: '🐟', rarity: 'common', weight: 30 },
+    { id: 'fish_salmon', name: 'Salmon', emoji: '🐟', rarity: 'common', weight: 25 },
+    { id: 'fish_trout', name: 'Trout', emoji: '🐟', rarity: 'common', weight: 20 },
+    { id: 'fish_tuna', name: 'Tuna', emoji: '🐠', rarity: 'uncommon', weight: 10 },
+    { id: 'fish_swordfish', name: 'Swordfish', emoji: '🐠', rarity: 'uncommon', weight: 7 },
+    { id: 'fish_octopus', name: 'Octopus', emoji: '🐙', rarity: 'rare', weight: 4 },
+    { id: 'fish_lobster', name: 'Lobster', emoji: '🦞', rarity: 'rare', weight: 2 },
+    { id: 'fish_shark', name: 'Shark', emoji: '🦈', rarity: 'epic', weight: 1.5 },
+    { id: 'fish_whale', name: 'Whale', emoji: '🐋', rarity: 'legendary', weight: 0.5 },
 ];
-
 const CATCH_MESSAGES = [
     'You cast your line into the crystal-clear waters...',
     'You wait patiently as your bobber floats...',
-    'After a few minutes of waiting, you feel a tug...',
+    'After a few minutes, the line begins to tug...',
     'The water ripples as something takes your bait...',
     'You reel in your catch with expert precision...',
 ];
 
+function chooseFish() {
+    const totalWeight = FISH_TYPES.reduce((sum, fish) => sum + fish.weight, 0);
+    let roll = Math.random() * totalWeight;
+    for (const fish of FISH_TYPES) {
+        roll -= fish.weight;
+        if (roll <= 0) return fish;
+    }
+    return FISH_TYPES[0];
+}
+
 export default {
     data: new SlashCommandBuilder()
         .setName('fish')
-        .setDescription('Go fishing to catch aquatic life and earn Crystals'),
+        .setDescription('Go fishing to catch aquatic life for your inventory'),
 
     execute: withErrorHandling(async (interaction, config, client) => {
         const deferred = await InteractionHelper.safeDefer(interaction);
         if (!deferred) return;
 
-        const userId = interaction.user.id;
-        const guildId = interaction.guildId;
         const now = Date.now();
-
-        const userData = await getEconomyData(client, guildId, userId);
-        userData.inventory = userData.inventory || {};
-
-        const lastFish = userData.lastFish || 0;
-        const hasFishingRod = (userData.inventory.fishing_rod || 0) > 0;
-
-        if (now < lastFish + FISH_COOLDOWN) {
-            const remaining = lastFish + FISH_COOLDOWN - now;
-            const hours = Math.floor(remaining / (1000 * 60 * 60));
-            const minutes = Math.floor((remaining % (1000 * 60 * 60)) / (1000 * 60));
-
-            throw createError(
-                'Fishing cooldown active',
-                ErrorTypes.RATE_LIMIT,
-                `You're too tired to fish right now. Rest for **${hours}h ${minutes}m** before fishing again.`,
-                { remaining, cooldownType: 'fish' }
-            );
-        }
-
-        const rand = Math.random();
-        let fishCaught;
-        if (rand < 0.5) {
-            fishCaught = FISH_TYPES.filter(f => f.rarity === 'common')[Math.floor(Math.random() * 3)];
-        } else if (rand < 0.75) {
-            fishCaught = FISH_TYPES.filter(f => f.rarity === 'uncommon')[Math.floor(Math.random() * 2)];
-        } else if (rand < 0.9) {
-            fishCaught = FISH_TYPES.filter(f => f.rarity === 'rare')[Math.floor(Math.random() * 2)];
-        } else if (rand < 0.98) {
-            fishCaught = FISH_TYPES.find(f => f.rarity === 'epic');
-        } else {
-            fishCaught = FISH_TYPES.find(f => f.rarity === 'legendary');
-        }
-
-        const baseEarned = Math.floor(Math.random() * (BASE_MAX_REWARD - BASE_MIN_REWARD + 1)) + BASE_MIN_REWARD;
-        let finalEarned = baseEarned;
-        let multiplierMessage = '';
-
-        if (hasFishingRod) {
-            finalEarned = Math.round(baseEarned * FISHING_ROD_MULTIPLIER);
-            multiplierMessage = '\n🎣 **Tidecaster Rod Bonus: +50%**';
-        }
-
+        const fish = chooseFish();
         const catchMessage = CATCH_MESSAGES[Math.floor(Math.random() * CATCH_MESSAGES.length)];
-
-        userData.wallet = (userData.wallet || 0) + finalEarned;
-        userData.lastFish = now;
-        await setEconomyData(client, guildId, userId, userData);
+        const transaction = await changeBalanceWithMetadata(client, {
+            guildId: interaction.guildId,
+            userId: interaction.user.id,
+            amount: null,
+            direction: 'none',
+            balanceType: 'pouch',
+            transactionType: 'fish_catch',
+            description: `Caught ${fish.name}`,
+            idempotencyKey: `fish:${interaction.id}`,
+            metadataUpdater: (current) => {
+                const lastFish = Number(current.lastFish) || 0;
+                const remaining = lastFish + FISH_COOLDOWN - now;
+                if (remaining > 0) {
+                    const minutes = Math.ceil(remaining / 60000);
+                    throw createError(
+                        'Fishing cooldown active',
+                        ErrorTypes.RATE_LIMIT,
+                        `You're too tired to fish right now. Rest for **${minutes}m** before fishing again.`,
+                        { remaining, cooldownType: 'fish' }
+                    );
+                }
+                const inventory = { ...(current.inventory || {}) };
+                inventory[fish.id] = (Number(inventory[fish.id]) || 0) + 1;
+                const receipt = { fishId: fish.id, fishName: fish.name, rarity: fish.rarity, caughtAt: now };
+                return {
+                    amount: 0,
+                    direction: 'none',
+                    metadata: { ...current, inventory, lastFish: now, lastFishReceipt: receipt },
+                    result: receipt,
+                };
+            },
+        });
 
         const rarityColors = {
             common: '#95A5A6',
             uncommon: '#2ECC71',
             rare: '#3498DB',
             epic: '#9B59B6',
-            legendary: '#F1C40F'
+            legendary: '#F1C40F',
         };
-
+        const result = transaction.result || { fishName: fish.name, rarity: fish.rarity };
         const embed = createEmbed({
-            title: '🎣 Fishing Success!',
-            description: `${catchMessage}\n\nYou caught a **${fishCaught.emoji} ${fishCaught.name}** and traded it for **${formatCurrency(finalEarned)}**!${multiplierMessage}`,
-            color: rarityColors[fishCaught.rarity]
+            title: transaction.duplicate ? '🎣 Catch Already Recorded' : '🎣 Fishing Success!',
+            description: `${catchMessage}\n\nYou caught **${fish.emoji} ${result.fishName || fish.name}**. It has been added to your inventory. Fish are not automatically sold.`,
+            color: rarityColors[result.rarity || fish.rarity],
         }).addFields(
-            {
-                name: 'New Pouch Balance',
-                value: formatCurrency(userData.wallet),
-                inline: true,
-            },
-            {
-                name: 'Rarity',
-                value: fishCaught.rarity.charAt(0).toUpperCase() + fishCaught.rarity.slice(1),
-                inline: true,
-            }
+            { name: 'Catch Rarity', value: (result.rarity || fish.rarity).charAt(0).toUpperCase() + (result.rarity || fish.rarity).slice(1), inline: true },
+            { name: 'Pouch Balance', value: formatCurrency(transaction.balances?.pouchBalance ?? 0), inline: true },
         ).setFooter({ text: 'Next fishing trip available in 45 minutes.' });
 
         await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
