@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
-
 import { pgConfig } from '../config/database/postgres.js';
 import { validateDiscordId } from '../utils/validation.js';
 import { createError, ErrorTypes } from '../utils/errorHandler.js';
 import { ensureEconomyAccount } from './economyAccountService.js';
+import {
+    ensureEconomyMetadataRow,
+    readEconomyMetadataForUpdate,
+    saveEconomyMetadataInTransaction,
+} from './economyMetadataService.js';
 
 const ACCOUNT_TABLE = pgConfig.tables.economy_accounts;
 const TRANSACTION_TABLE = pgConfig.tables.economy_transactions;
 
 function getPool(client) {
     const pool = client?.db?.pool;
-
     if (!pool || typeof pool.connect !== 'function') {
         throw createError(
             'Database unavailable',
@@ -18,14 +21,12 @@ function getPool(client) {
             'The economy database is currently unavailable.'
         );
     }
-
     return pool;
 }
 
 function validateIds(guildId, userId) {
     const validGuildId = validateDiscordId(guildId, 'guildId');
     const validUserId = validateDiscordId(userId, 'userId');
-
     if (!validGuildId || !validUserId) {
         throw createError(
             'Invalid economy transaction identifiers',
@@ -33,25 +34,17 @@ function validateIds(guildId, userId) {
             'The server or member identifier is invalid.'
         );
     }
-
-    return {
-        guildId: validGuildId,
-        userId: validUserId,
-    };
+    return { guildId: validGuildId, userId: validUserId };
 }
 
 function validateAmount(amount) {
-    if (
-        !Number.isSafeInteger(amount) ||
-        amount <= 0
-    ) {
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
         throw createError(
             'Invalid economy transaction amount',
             ErrorTypes.VALIDATION,
             'The amount must be a positive whole number.'
         );
     }
-
     return amount;
 }
 
@@ -63,40 +56,28 @@ function validateBalanceType(balanceType) {
             'Choose either pouch or bank.'
         );
     }
-
     return balanceType;
 }
 
 function validateIdempotencyKey(key) {
-    if (key === undefined || key === null) {
-        return randomUUID();
-    }
-
-    if (
-        typeof key !== 'string' ||
-        key.length < 1 ||
-        key.length > 128
-    ) {
+    if (key === undefined || key === null) return randomUUID();
+    if (typeof key !== 'string' || key.length < 1 || key.length > 128) {
         throw createError(
             'Invalid idempotency key',
             ErrorTypes.VALIDATION,
             'The transaction request could not be validated.'
         );
     }
-
     return key;
 }
 
 function balanceColumn(balanceType) {
-    return balanceType === 'pouch'
-        ? 'pouch_balance'
-        : 'bank_balance';
+    return balanceType === 'pouch' ? 'pouch_balance' : 'bank_balance';
 }
 
 function normalizeBalance(row) {
     const pouchBalance = Number(row.pouch_balance);
     const bankBalance = Number(row.bank_balance);
-
     if (
         !Number.isSafeInteger(pouchBalance) ||
         !Number.isSafeInteger(bankBalance) ||
@@ -109,45 +90,42 @@ function normalizeBalance(row) {
             'An account balance is invalid and requires investigation.'
         );
     }
-
-    return {
-        pouchBalance,
-        bankBalance,
-    };
+    return { pouchBalance, bankBalance };
 }
 
-async function getExistingTransaction(
-    dbClient,
-    guildId,
-    idempotencyKey
-) {
+function getDuplicateMetadataReceipt(metadata, transaction) {
+    if (!metadata || !transaction) return null;
+    const receiptKeyByType = {
+        daily_reward: 'lastDailyReceipt',
+        work_reward: 'lastWorkReceipt',
+        mine_reward: 'lastMineReceipt',
+        scavenge_reward: 'lastScavengeReceipt',
+        shop_purchase: 'lastPurchaseReceipt',
+    };
+    const key = receiptKeyByType[transaction.transaction_type];
+    return key && metadata[key] && typeof metadata[key] === 'object'
+        ? metadata[key]
+        : null;
+}
+
+async function getExistingTransaction(dbClient, guildId, idempotencyKey) {
     const result = await dbClient.query(
         `SELECT id, guild_id, user_id, transaction_type,
                 amount, balance_type, related_user_id,
                 description, idempotency_key, created_at
          FROM ${TRANSACTION_TABLE}
-         WHERE guild_id = $1
-           AND idempotency_key = $2
+         WHERE guild_id = $1 AND idempotency_key = $2
          LIMIT 1`,
         [guildId, idempotencyKey]
     );
-
     return result.rows[0] || null;
 }
 
 async function insertLedgerEntry(dbClient, entry) {
     const result = await dbClient.query(
         `INSERT INTO ${TRANSACTION_TABLE}
-            (
-                guild_id,
-                user_id,
-                transaction_type,
-                amount,
-                balance_type,
-                related_user_id,
-                description,
-                idempotency_key
-            )
+            (guild_id, user_id, transaction_type, amount, balance_type,
+             related_user_id, description, idempotency_key)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          ON CONFLICT (guild_id, idempotency_key)
          WHERE idempotency_key IS NOT NULL
@@ -164,15 +142,10 @@ async function insertLedgerEntry(dbClient, entry) {
             entry.idempotencyKey,
         ]
     );
-
     return result.rows[0] || null;
 }
 
-async function lockAccount(
-    dbClient,
-    guildId,
-    userId
-) {
+async function lockAccount(dbClient, guildId, userId) {
     const result = await dbClient.query(
         `SELECT guild_id, user_id, pouch_balance, bank_balance
          FROM ${ACCOUNT_TABLE}
@@ -180,7 +153,6 @@ async function lockAccount(
          FOR UPDATE`,
         [guildId, userId]
     );
-
     if (!result.rows.length) {
         throw createError(
             'Economy account not found',
@@ -188,35 +160,21 @@ async function lockAccount(
             'The economy account could not be found.'
         );
     }
-
     return result.rows[0];
 }
 
-async function updateBalance(
-    dbClient,
-    guildId,
-    userId,
-    balanceType,
-    amount,
-    operation
-) {
+async function updateBalance(dbClient, guildId, userId, balanceType, amount, operation) {
     const column = balanceColumn(balanceType);
     const operator = operation === 'add' ? '+' : '-';
-
     const result = await dbClient.query(
         `UPDATE ${ACCOUNT_TABLE}
          SET ${column} = ${column} ${operator} $3,
              updated_at = CURRENT_TIMESTAMP
-         WHERE guild_id = $1
-           AND user_id = $2
-           AND (
-                $4 = 'add'
-                OR ${column} >= $3
-           )
+         WHERE guild_id = $1 AND user_id = $2
+           AND ($4 = 'add' OR ${column} >= $3)
          RETURNING pouch_balance, bank_balance`,
         [guildId, userId, amount, operation]
     );
-
     if (!result.rows.length) {
         throw createError(
             'Insufficient economy funds',
@@ -224,130 +182,197 @@ async function updateBalance(
             'You do not have enough funds for this transaction.'
         );
     }
-
     return normalizeBalance(result.rows[0]);
 }
 
 /**
- * Adds or removes funds from one account balance.
+ * Atomic balance + optional metadata transaction.
+ * metadataUpdater runs while the account and metadata rows are locked and may
+ * return { metadata, amount, direction, balanceType, result }. This is used by
+ * daily/work/activity/purchase commands so reward, cooldown and inventory state
+ * commit or roll back together.
  *
- * direction: "add" or "remove"
- * balanceType: "pouch" or "bank"
+ * Set amount: 0 with a metadataUpdater for a metadata-only operation (for
+ * example, a failed scavenge attempt that still consumes its cooldown). Such
+ * operations do not create a currency ledger entry because no currency moved.
  */
-export async function changeBalance(
+export async function changeBalanceWithMetadata(
     client,
     {
         guildId,
         userId,
-        amount,
+        amount = null,
         balanceType = 'pouch',
-        direction,
+        direction = 'add',
         transactionType,
         description = null,
         idempotencyKey = null,
+        metadataUpdater = null,
+        maxBalance = null,
     }
 ) {
     const ids = validateIds(guildId, userId);
-    validateAmount(amount);
     validateBalanceType(balanceType);
-
-    if (!['add', 'remove'].includes(direction)) {
+    if (amount !== null && amount !== 0) validateAmount(amount);
+    if (!['add', 'remove', 'none'].includes(direction)) {
         throw createError(
             'Invalid balance operation',
             ErrorTypes.VALIDATION,
             'The balance operation is invalid.'
         );
     }
-
-    if (
-        typeof transactionType !== 'string' ||
-        !/^[a-zA-Z0-9_-]{1,64}$/.test(transactionType)
-    ) {
+    if (typeof transactionType !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(transactionType)) {
         throw createError(
             'Invalid transaction type',
             ErrorTypes.VALIDATION,
             'The transaction type is invalid.'
         );
     }
+    if (metadataUpdater !== null && typeof metadataUpdater !== 'function') {
+        throw new TypeError('metadataUpdater must be a function when supplied.');
+    }
+    if (maxBalance !== null && (!Number.isSafeInteger(maxBalance) || maxBalance < 0)) {
+        throw createError(
+            'Invalid maximum balance',
+            ErrorTypes.VALIDATION,
+            'The account limit is invalid.'
+        );
+    }
 
     const key = validateIdempotencyKey(idempotencyKey);
     const pool = getPool(client);
-
-    await ensureEconomyAccount(
-        client,
-        ids.guildId,
-        ids.userId
-    );
-
+    await ensureEconomyAccount(client, ids.guildId, ids.userId);
     const dbClient = await pool.connect();
 
     try {
         await dbClient.query('BEGIN');
+        const lockedRow = await lockAccount(dbClient, ids.guildId, ids.userId);
+        const balancesBefore = normalizeBalance(lockedRow);
+        let metadata = null;
 
-        await lockAccount(
-            dbClient,
-            ids.guildId,
-            ids.userId
-        );
+        if (metadataUpdater) {
+            await ensureEconomyMetadataRow(dbClient, ids.guildId, ids.userId);
+            metadata = await readEconomyMetadataForUpdate(dbClient, ids.guildId, ids.userId);
+        }
 
-        const existing = await getExistingTransaction(
-            dbClient,
-            ids.guildId,
-            key
-        );
-
+        const existing = await getExistingTransaction(dbClient, ids.guildId, key);
         if (existing) {
             await dbClient.query('COMMIT');
-
             return {
                 duplicate: true,
                 transaction: existing,
+                balances: balancesBefore,
+                metadata,
+                result: getDuplicateMetadataReceipt(metadata, existing),
             };
         }
 
-        const ledgerEntry = await insertLedgerEntry(
-            dbClient,
-            {
+        let proposal = {
+            amount,
+            direction,
+            balanceType,
+            metadata,
+            result: null,
+        };
+
+        if (metadataUpdater) {
+            const updatedProposal = await metadataUpdater(
+                metadata ? { ...metadata } : {},
+                balancesBefore
+            );
+            if (!updatedProposal || typeof updatedProposal !== 'object') {
+                throw new TypeError('metadataUpdater must return a transaction proposal.');
+            }
+            proposal = { ...proposal, ...updatedProposal };
+        }
+
+        const finalAmount = proposal.amount ?? 0;
+        const finalDirection = proposal.direction ?? 'none';
+        const finalBalanceType = proposal.balanceType ?? balanceType;
+        validateBalanceType(finalBalanceType);
+
+        if (finalAmount !== 0) validateAmount(finalAmount);
+        if (finalAmount === 0 && !metadataUpdater) {
+            throw createError(
+                'Empty economy transaction',
+                ErrorTypes.VALIDATION,
+                'The economy transaction contains no balance or metadata change.'
+            );
+        }
+        if (finalAmount > 0 && !['add', 'remove'].includes(finalDirection)) {
+            throw createError(
+                'Invalid balance operation',
+                ErrorTypes.VALIDATION,
+                'The balance operation is invalid.'
+            );
+        }
+
+        let balances = balancesBefore;
+        let transactionId = null;
+
+        if (finalAmount > 0) {
+            if (maxBalance !== null && finalDirection === 'add') {
+                const current = finalBalanceType === 'pouch'
+                    ? balancesBefore.pouchBalance
+                    : balancesBefore.bankBalance;
+                if (current + finalAmount > maxBalance) {
+                    throw createError(
+                        'Balance capacity exceeded',
+                        ErrorTypes.USER_INPUT,
+                        'This transaction would exceed the account capacity.'
+                    );
+                }
+            }
+
+            const ledgerEntry = await insertLedgerEntry(dbClient, {
                 guildId: ids.guildId,
                 userId: ids.userId,
                 transactionType,
-                amount,
-                balanceType,
+                amount: finalAmount,
+                balanceType: finalBalanceType,
                 description,
                 idempotencyKey: key,
-            }
-        );
+            });
 
-        if (!ledgerEntry) {
-            const duplicate = await getExistingTransaction(
+            if (!ledgerEntry) {
+                const duplicate = await getExistingTransaction(dbClient, ids.guildId, key);
+                await dbClient.query('COMMIT');
+                return {
+                    duplicate: true,
+                    transaction: duplicate,
+                    balances: balancesBefore,
+                    metadata,
+                    result: getDuplicateMetadataReceipt(metadata, duplicate),
+                };
+            }
+
+            transactionId = ledgerEntry.id;
+            balances = await updateBalance(
                 dbClient,
                 ids.guildId,
-                key
+                ids.userId,
+                finalBalanceType,
+                finalAmount,
+                finalDirection
             );
-
-            await dbClient.query('COMMIT');
-
-            return {
-                duplicate: true,
-                transaction: duplicate,
-            };
         }
 
-        const balances = await updateBalance(
-            dbClient,
-            ids.guildId,
-            ids.userId,
-            balanceType,
-            amount,
-            direction
-        );
+        if (proposal.metadata && metadataUpdater) {
+            metadata = await saveEconomyMetadataInTransaction(
+                dbClient,
+                ids.guildId,
+                ids.userId,
+                proposal.metadata
+            );
+        }
 
         await dbClient.query('COMMIT');
-
         return {
             duplicate: false,
-            transactionId: ledgerEntry.id,
+            transactionId,
             balances,
+            metadata,
+            result: proposal.result ?? null,
         };
     } catch (error) {
         await dbClient.query('ROLLBACK').catch(() => {});
@@ -357,10 +382,12 @@ export async function changeBalance(
     }
 }
 
-/**
- * Transfers pouch funds between two members.
- * Both accounts and the ledger entry are changed atomically.
- */
+/** Adds or removes funds from one authoritative account balance. */
+export async function changeBalance(client, options) {
+    return changeBalanceWithMetadata(client, options);
+}
+
+/** Transfers pouch funds between two members atomically. */
 export async function transferPouch(
     client,
     {
@@ -374,9 +401,7 @@ export async function transferPouch(
 ) {
     const sender = validateIds(guildId, fromUserId);
     const receiver = validateIds(guildId, toUserId);
-
     validateAmount(amount);
-
     if (sender.userId === receiver.userId) {
         throw createError(
             'Self-transfer rejected',
@@ -387,111 +412,62 @@ export async function transferPouch(
 
     const key = validateIdempotencyKey(idempotencyKey);
     const pool = getPool(client);
-
-    await ensureEconomyAccount(
-        client,
-        sender.guildId,
-        sender.userId
-    );
-
-    await ensureEconomyAccount(
-        client,
-        receiver.guildId,
-        receiver.userId
-    );
-
+    await ensureEconomyAccount(client, sender.guildId, sender.userId);
+    await ensureEconomyAccount(client, receiver.guildId, receiver.userId);
     const dbClient = await pool.connect();
 
     try {
         await dbClient.query('BEGIN');
-
-        const orderedIds = [
-            sender.userId,
-            receiver.userId,
-        ].sort();
-
+        const orderedIds = [sender.userId, receiver.userId].sort();
         const lockedAccounts = new Map();
-
         for (const userId of orderedIds) {
-            const account = await lockAccount(
-                dbClient,
-                sender.guildId,
-                userId
+            lockedAccounts.set(
+                userId,
+                await lockAccount(dbClient, sender.guildId, userId)
             );
-
-            lockedAccounts.set(userId, account);
         }
 
-        const existing = await getExistingTransaction(
-            dbClient,
-            sender.guildId,
-            key
-        );
-
+        const existing = await getExistingTransaction(dbClient, sender.guildId, key);
         if (existing) {
             await dbClient.query('COMMIT');
-
             return {
                 duplicate: true,
                 transaction: existing,
+                senderBalances: normalizeBalance(lockedAccounts.get(sender.userId)),
+                receiverBalances: normalizeBalance(lockedAccounts.get(receiver.userId)),
             };
         }
 
-        const ledgerEntry = await insertLedgerEntry(
-            dbClient,
-            {
-                guildId: sender.guildId,
-                userId: sender.userId,
-                transactionType: 'transfer',
-                amount,
-                balanceType: 'pouch',
-                relatedUserId: receiver.userId,
-                description,
-                idempotencyKey: key,
-            }
-        );
+        const ledgerEntry = await insertLedgerEntry(dbClient, {
+            guildId: sender.guildId,
+            userId: sender.userId,
+            transactionType: 'transfer',
+            amount,
+            balanceType: 'pouch',
+            relatedUserId: receiver.userId,
+            description,
+            idempotencyKey: key,
+        });
 
         if (!ledgerEntry) {
-            const duplicate = await getExistingTransaction(
-                dbClient,
-                sender.guildId,
-                key
-            );
-
+            const duplicate = await getExistingTransaction(dbClient, sender.guildId, key);
             await dbClient.query('COMMIT');
-
             return {
                 duplicate: true,
                 transaction: duplicate,
+                senderBalances: normalizeBalance(lockedAccounts.get(sender.userId)),
+                receiverBalances: normalizeBalance(lockedAccounts.get(receiver.userId)),
             };
         }
 
         const senderBalances = await updateBalance(
-            dbClient,
-            sender.guildId,
-            sender.userId,
-            'pouch',
-            amount,
-            'remove'
+            dbClient, sender.guildId, sender.userId, 'pouch', amount, 'remove'
         );
-
         const receiverBalances = await updateBalance(
-            dbClient,
-            receiver.guildId,
-            receiver.userId,
-            'pouch',
-            amount,
-            'add'
+            dbClient, sender.guildId, receiver.userId, 'pouch', amount, 'add'
         );
-
         await dbClient.query('COMMIT');
-
-        return {
-            duplicate: false,
-            transactionId: ledgerEntry.id,
-            senderBalances,
-            receiverBalances,
-        };
+        return { duplicate: false, transactionId: ledgerEntry.id, senderBalances, receiverBalances };
     } catch (error) {
         await dbClient.query('ROLLBACK').catch(() => {});
         throw error;
@@ -500,10 +476,6 @@ export async function transferPouch(
     }
 }
 
-/**
- * Moves funds between pouch and bank.
- * No fees or interest are applied.
- */
 async function moveFunds(
     client,
     {
@@ -514,99 +486,69 @@ async function moveFunds(
         toBalance,
         transactionType,
         idempotencyKey = null,
+        maxToBalance = null,
     }
 ) {
     const ids = validateIds(guildId, userId);
     validateAmount(amount);
-
+    validateBalanceType(fromBalance);
+    validateBalanceType(toBalance);
     const key = validateIdempotencyKey(idempotencyKey);
     const pool = getPool(client);
-
-    await ensureEconomyAccount(
-        client,
-        ids.guildId,
-        ids.userId
-    );
-
+    await ensureEconomyAccount(client, ids.guildId, ids.userId);
     const dbClient = await pool.connect();
 
     try {
         await dbClient.query('BEGIN');
-
-        await lockAccount(
-            dbClient,
-            ids.guildId,
-            ids.userId
-        );
-
-        const existing = await getExistingTransaction(
-            dbClient,
-            ids.guildId,
-            key
-        );
-
+        const lockedRow = await lockAccount(dbClient, ids.guildId, ids.userId);
+        const balancesBefore = normalizeBalance(lockedRow);
+        const existing = await getExistingTransaction(dbClient, ids.guildId, key);
         if (existing) {
             await dbClient.query('COMMIT');
-
-            return {
-                duplicate: true,
-                transaction: existing,
-            };
+            return { duplicate: true, transaction: existing, balances: balancesBefore };
         }
 
-        const ledgerEntry = await insertLedgerEntry(
-            dbClient,
-            {
-                guildId: ids.guildId,
-                userId: ids.userId,
-                transactionType,
-                amount,
-                balanceType: `${fromBalance}_to_${toBalance}`,
-                description: `${fromBalance} to ${toBalance}`,
-                idempotencyKey: key,
+        if (maxToBalance !== null) {
+            if (!Number.isSafeInteger(maxToBalance) || maxToBalance < 0) {
+                throw createError(
+                    'Invalid bank capacity',
+                    ErrorTypes.VALIDATION,
+                    'The bank capacity setting is invalid.'
+                );
             }
-        );
-
-        if (!ledgerEntry) {
-            const duplicate = await getExistingTransaction(
-                dbClient,
-                ids.guildId,
-                key
-            );
-
-            await dbClient.query('COMMIT');
-
-            return {
-                duplicate: true,
-                transaction: duplicate,
-            };
+            const currentToBalance = toBalance === 'pouch'
+                ? balancesBefore.pouchBalance
+                : balancesBefore.bankBalance;
+            if (currentToBalance + amount > maxToBalance) {
+                throw createError(
+                    'Bank capacity exceeded',
+                    ErrorTypes.USER_INPUT,
+                    'This deposit would exceed your bank capacity.'
+                );
+            }
         }
 
-        await updateBalance(
-            dbClient,
-            ids.guildId,
-            ids.userId,
-            fromBalance,
+        const ledgerEntry = await insertLedgerEntry(dbClient, {
+            guildId: ids.guildId,
+            userId: ids.userId,
+            transactionType,
             amount,
-            'remove'
-        );
+            balanceType: `${fromBalance}_to_${toBalance}`,
+            description: `${fromBalance} to ${toBalance}`,
+            idempotencyKey: key,
+        });
+        if (!ledgerEntry) {
+            const duplicate = await getExistingTransaction(dbClient, ids.guildId, key);
+            await dbClient.query('COMMIT');
+            return { duplicate: true, transaction: duplicate, balances: balancesBefore };
+        }
 
+        await updateBalance(dbClient, ids.guildId, ids.userId, fromBalance, amount, 'remove');
         const balances = await updateBalance(
-            dbClient,
-            ids.guildId,
-            ids.userId,
-            toBalance,
-            amount,
-            'add'
+            dbClient, ids.guildId, ids.userId, toBalance, amount, 'add'
         );
-
         await dbClient.query('COMMIT');
-
-        return {
-            duplicate: false,
-            transactionId: ledgerEntry.id,
-            balances,
-        };
+        return { duplicate: false, transactionId: ledgerEntry.id, balances };
     } catch (error) {
         await dbClient.query('ROLLBACK').catch(() => {});
         throw error;
@@ -620,7 +562,8 @@ export async function depositFunds(
     guildId,
     userId,
     amount,
-    idempotencyKey = null
+    idempotencyKey = null,
+    maxBankBalance = null
 ) {
     return moveFunds(client, {
         guildId,
@@ -630,16 +573,11 @@ export async function depositFunds(
         toBalance: 'bank',
         transactionType: 'deposit',
         idempotencyKey,
+        maxToBalance: maxBankBalance,
     });
 }
 
-export async function withdrawFunds(
-    client,
-    guildId,
-    userId,
-    amount,
-    idempotencyKey = null
-) {
+export async function withdrawFunds(client, guildId, userId, amount, idempotencyKey = null) {
     return moveFunds(client, {
         guildId,
         userId,
@@ -653,6 +591,7 @@ export async function withdrawFunds(
 
 export default {
     changeBalance,
+    changeBalanceWithMetadata,
     transferPouch,
     depositFunds,
     withdrawFunds,
