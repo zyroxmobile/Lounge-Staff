@@ -1,10 +1,12 @@
 import { SlashCommandBuilder } from 'discord.js';
+import { pgConfig } from '../../config/database/postgres.js';
 import { createEmbed } from '../../utils/embeds.js';
 import { formatCrystalAmount } from '../../utils/economy.js';
 import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
 import { logger } from '../../utils/logger.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
-import { getEconomyPrefix } from '../../utils/database.js';
+
+const ACCOUNT_TABLE = pgConfig.tables.economy_accounts;
 
 export default {
     data: new SlashCommandBuilder()
@@ -17,62 +19,91 @@ export default {
         if (!deferred) return;
 
         const guildId = interaction.guildId;
-        logger.debug('[ECONOMY] Leaderboard requested', { guildId });
+        const pool = client?.db?.pool;
 
-        const prefix = getEconomyPrefix(guildId);
-        let allKeys = await client.db.list(prefix);
-        if (!Array.isArray(allKeys)) {
-            allKeys = [];
-        }
-
-        if (allKeys.length === 0) {
+        if (!pool || typeof pool.query !== 'function') {
             throw createError(
-                'No economy data found',
-                ErrorTypes.VALIDATION,
-                'No Crystal economy data found for this server yet.'
+                'Economy database unavailable',
+                ErrorTypes.DATABASE,
+                'The economy leaderboard is temporarily unavailable. Please try again later.',
+                { guildId }
             );
         }
 
-        const allUserData = [];
-        for (const key of allKeys) {
-            const userId = key.replace(prefix, '');
-            const userData = await client.db.get(key);
-            if (userData) {
-                allUserData.push({
-                    userId,
-                    netWorth: (userData.wallet || 0) + (userData.bank || 0),
-                });
-            }
+        logger.debug('[ECONOMY] PostgreSQL leaderboard requested', { guildId });
+
+        const result = await pool.query(
+            `SELECT
+                user_id,
+                pouch_balance,
+                bank_balance,
+                (pouch_balance + bank_balance) AS net_worth
+             FROM ${ACCOUNT_TABLE}
+             WHERE guild_id = $1
+             ORDER BY net_worth DESC, user_id ASC
+             LIMIT 10`,
+            [guildId]
+        );
+
+        const topUsers = result.rows.map((row) => ({
+            userId: row.user_id,
+            netWorth: Number(row.net_worth),
+        }));
+
+        const rankResult = await pool.query(
+            `SELECT COUNT(*) + 1 AS user_rank
+             FROM ${ACCOUNT_TABLE}
+             WHERE guild_id = $1
+               AND (pouch_balance + bank_balance) > (
+                   SELECT (pouch_balance + bank_balance)
+                   FROM ${ACCOUNT_TABLE}
+                   WHERE guild_id = $1 AND user_id = $2
+               )`,
+            [guildId, interaction.user.id]
+        );
+
+        const hasAccount = await pool.query(
+            `SELECT 1
+             FROM ${ACCOUNT_TABLE}
+             WHERE guild_id = $1 AND user_id = $2
+             LIMIT 1`,
+            [guildId, interaction.user.id]
+        );
+
+        const userRank = hasAccount.rows.length
+            ? Number(rankResult.rows[0]?.user_rank || 0)
+            : 0;
+
+        if (topUsers.length === 0) {
+            throw createError(
+                'No economy accounts found',
+                ErrorTypes.VALIDATION,
+                'No Crystal economy accounts have been created for this server yet.',
+                { guildId }
+            );
         }
 
-        allUserData.sort((a, b) => b.netWorth - a.netWorth);
-
-        const topUsers = allUserData.slice(0, 10);
-        const userRank = allUserData.findIndex((u) => u.userId === interaction.user.id) + 1;
         const rankEmoji = ['🥇', '🥈', '🥉'];
 
-        const leaderboardEntries = topUsers.map((user, i) => {
-            const rank = i + 1;
-            const emoji = rankEmoji[i] || `**#${rank}**`;
-            return `${emoji} <@${user.userId}> — ${formatCrystalAmount(user.netWorth)}`;
+        const leaderboardEntries = topUsers.map((user, index) => {
+            const rank = index + 1;
+            const marker = rankEmoji[index] || `**#${rank}**`;
+
+            return `${marker} <@${user.userId}> — ${formatCrystalAmount(user.netWorth)}`;
         });
 
-        logger.info('[ECONOMY] Leaderboard generated', {
+        logger.info('[ECONOMY] PostgreSQL leaderboard generated', {
             guildId,
-            userCount: allUserData.length,
+            userCount: topUsers.length,
             userRank,
         });
 
-        const description = leaderboardEntries.length > 0
-            ? leaderboardEntries.join('\n')
-            : 'No Crystal economy data is available for this server yet.';
-
         const embed = createEmbed({
             title: '◈ Crystal Wealth Leaderboard',
-            description,
+            description: leaderboardEntries.join('\n'),
             footer: `Your Rank: ${userRank > 0 ? `#${userRank}` : 'Unranked'}`,
         });
 
         await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
-    }, { command: 'eleaderboard' })
+    }, { command: 'eleaderboard' }),
 };
