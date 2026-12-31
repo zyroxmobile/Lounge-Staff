@@ -53,19 +53,17 @@ export default {
             account.bankBalance
         );
 
-        await withdrawFunds(
+        const transaction = await withdrawFunds(
             client,
             guildId,
             userId,
             withdrawAmount,
             `withdraw:${interaction.id}`
         );
-
-        const updatedAccount = await getOrCreateEconomyAccount(
-            client,
-            guildId,
-            userId
-        );
+        const updatedAccount = {
+            pouchBalance: transaction.balances.pouchBalance,
+            bankBalance: transaction.balances.bankBalance,
+        };
 
         const embed = successEmbed(
             '💸 Withdrawal Successful',
