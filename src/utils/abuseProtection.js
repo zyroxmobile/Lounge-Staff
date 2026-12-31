@@ -1,6 +1,11 @@
+
 // abuseProtection.js
 
-import { checkRateLimit, getRateLimitStatus, clearAllRateLimits } from './rateLimiter.js';
+import {
+  checkRateLimit,
+  getRateLimitStatus,
+  clearAllRateLimits
+} from './rateLimiter.js';
 import { logger } from './logger.js';
 
 const DEFAULT_PROTECTION_POLICY = Object.freeze({
@@ -33,8 +38,7 @@ const RISKY_COMMAND_NAMES = new Set([
   'unban',
   'lock',
   'unlock',
-  'ticket',
-  'reactroles'
+  'ticket'
 ]);
 
 const blockedAttemptStore = new Map();
@@ -49,24 +53,36 @@ function normalizeCommandName(commandName) {
 
 function getCommandPolicy(command) {
   const protection = command?.abuseProtection || {};
-  const maxAttempts = Number.isInteger(protection.maxAttempts) && protection.maxAttempts > 0
-    ? protection.maxAttempts
-    : DEFAULT_PROTECTION_POLICY.maxAttempts;
-  const windowMs = Number.isInteger(protection.windowMs) && protection.windowMs > 0
-    ? protection.windowMs
-    : DEFAULT_PROTECTION_POLICY.windowMs;
+
+  const maxAttempts =
+    Number.isInteger(protection.maxAttempts) &&
+    protection.maxAttempts > 0
+      ? protection.maxAttempts
+      : DEFAULT_PROTECTION_POLICY.maxAttempts;
+
+  const windowMs =
+    Number.isInteger(protection.windowMs) &&
+    protection.windowMs > 0
+      ? protection.windowMs
+      : DEFAULT_PROTECTION_POLICY.windowMs;
 
   return { maxAttempts, windowMs };
 }
 
 function getAnomalyPolicy(command) {
   const anomaly = command?.abuseProtection?.anomaly || {};
-  const threshold = Number.isInteger(anomaly.threshold) && anomaly.threshold > 0
-    ? anomaly.threshold
-    : DEFAULT_ANOMALY_POLICY.threshold;
-  const windowMs = Number.isInteger(anomaly.windowMs) && anomaly.windowMs > 0
-    ? anomaly.windowMs
-    : DEFAULT_ANOMALY_POLICY.windowMs;
+
+  const threshold =
+    Number.isInteger(anomaly.threshold) &&
+    anomaly.threshold > 0
+      ? anomaly.threshold
+      : DEFAULT_ANOMALY_POLICY.threshold;
+
+  const windowMs =
+    Number.isInteger(anomaly.windowMs) &&
+    anomaly.windowMs > 0
+      ? anomaly.windowMs
+      : DEFAULT_ANOMALY_POLICY.windowMs;
 
   return { threshold, windowMs };
 }
@@ -74,10 +90,17 @@ function getAnomalyPolicy(command) {
 function getProtectionKey(interaction, commandName) {
   const guildScope = interaction.guildId || 'dm';
   const userId = interaction.user?.id || 'unknown_user';
+
   return `${guildScope}:${userId}:${normalizeCommandName(commandName)}`;
 }
 
-function recordBlockedAttempt(key, commandName, interaction, command, remainingMs) {
+function recordBlockedAttempt(
+  key,
+  commandName,
+  interaction,
+  command,
+  remainingMs
+) {
   const now = Date.now();
   const anomalyPolicy = getAnomalyPolicy(command);
   const current = blockedAttemptStore.get(key);
@@ -88,22 +111,30 @@ function recordBlockedAttempt(key, commandName, interaction, command, remainingM
       windowStart: now,
       thresholdReachedAt: null
     });
+
     return;
   }
 
   current.count += 1;
 
-  if (current.count >= anomalyPolicy.threshold && !current.thresholdReachedAt) {
+  if (
+    current.count >= anomalyPolicy.threshold &&
+    !current.thresholdReachedAt
+  ) {
     current.thresholdReachedAt = now;
-    logger.warn('Abuse anomaly detected for risky command cooldown breaches', {
-      event: 'interaction.command.abuse_anomaly',
-      guildId: interaction.guildId,
-      userId: interaction.user?.id,
-      command: normalizeCommandName(commandName),
-      anomalyCount: current.count,
-      anomalyWindowMs: anomalyPolicy.windowMs,
-      cooldownRemainingMs: remainingMs
-    });
+
+    logger.warn(
+      'Abuse anomaly detected for risky command cooldown breaches',
+      {
+        event: 'interaction.command.abuse_anomaly',
+        guildId: interaction.guildId,
+        userId: interaction.user?.id,
+        command: normalizeCommandName(commandName),
+        anomalyCount: current.count,
+        anomalyWindowMs: anomalyPolicy.windowMs,
+        cooldownRemainingMs: remainingMs
+      }
+    );
   }
 }
 
@@ -129,6 +160,7 @@ export function formatCooldownDuration(ms) {
 
 export function isRiskyCommand(command, commandName) {
   const protectionEnabled = command?.abuseProtection?.enabled;
+
   if (protectionEnabled === false) {
     return false;
   }
@@ -138,15 +170,21 @@ export function isRiskyCommand(command, commandName) {
   }
 
   const normalizedName = normalizeCommandName(commandName);
+
   if (RISKY_COMMAND_NAMES.has(normalizedName)) {
     return true;
   }
 
   const normalizedCategory = normalizeCommandCategory(command);
+
   return RISKY_COMMAND_CATEGORIES.has(normalizedCategory);
 }
 
-export async function enforceAbuseProtection(interaction, command, commandName) {
+export async function enforceAbuseProtection(
+  interaction,
+  command,
+  commandName
+) {
   if (!isRiskyCommand(command, commandName)) {
     return {
       allowed: true,
@@ -158,7 +196,12 @@ export async function enforceAbuseProtection(interaction, command, commandName) 
 
   const policy = getCommandPolicy(command);
   const key = getProtectionKey(interaction, commandName);
-  const allowed = await checkRateLimit(key, policy.maxAttempts, policy.windowMs);
+
+  const allowed = await checkRateLimit(
+    key,
+    policy.maxAttempts,
+    policy.windowMs
+  );
 
   if (allowed) {
     return {
@@ -183,7 +226,13 @@ export async function enforceAbuseProtection(interaction, command, commandName) 
     attemptCount: status?.attempts || 0
   });
 
-  recordBlockedAttempt(key, commandName, interaction, command, remainingMs);
+  recordBlockedAttempt(
+    key,
+    commandName,
+    interaction,
+    command,
+    remainingMs
+  );
 
   return {
     allowed: false,
