@@ -1,8 +1,14 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { successEmbed, warningEmbed } from '../../utils/embeds.js';
-import { getEconomyData, setEconomyData, formatCurrency } from '../../utils/economy.js';
+import { formatCurrency } from '../../utils/economy.js';
 import { botConfig } from '../../config/bot.js';
-import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
+import { changeBalance } from '../../services/economyTransactionService.js';
+import { consumeEconomyCooldown } from '../../services/economyCooldownService.js';
+import {
+    withErrorHandling,
+    createError,
+    ErrorTypes,
+} from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
 const COOLDOWN = 30 * 60 * 1000;
@@ -21,41 +27,56 @@ export default {
 
         const userId = interaction.user.id;
         const guildId = interaction.guildId;
-        const now = Date.now();
 
-        const userData = await getEconomyData(client, guildId, userId);
-        if (!userData) {
-            throw createError(
-                'Failed to load economy data',
-                ErrorTypes.DATABASE,
-                'Failed to load your economy data. Please try again later.',
-                { userId, guildId }
+        const cooldown = await consumeEconomyCooldown(
+            client,
+            guildId,
+            userId,
+            'beg',
+            COOLDOWN
+        );
+
+        if (!cooldown.allowed) {
+            const minutes = Math.floor(cooldown.remainingMs / 60000);
+            const seconds = Math.floor(
+                (cooldown.remainingMs % 60000) / 1000
             );
-        }
 
-        const lastBeg = userData.lastBeg || 0;
-        const remainingTime = lastBeg + COOLDOWN - now;
-
-        if (remainingTime > 0) {
-            const minutes = Math.floor(remainingTime / 60000);
-            const seconds = Math.floor((remainingTime % 60000) / 1000);
-            const timeMessage = minutes > 0 ? `${minutes}m ${seconds}s` : `${seconds}s`;
+            const timeMessage = minutes > 0
+                ? `${minutes}m ${seconds}s`
+                : `${seconds}s`;
 
             throw createError(
                 'Beg cooldown active',
                 ErrorTypes.RATE_LIMIT,
                 `Give people a break! Try again in **${timeMessage}**.`,
-                { remainingTime, cooldownType: 'beg' }
+                {
+                    remainingTime: cooldown.remainingMs,
+                    cooldownType: 'beg',
+                }
             );
         }
 
         const success = Math.random() < SUCCESS_CHANCE;
         let replyEmbed;
-        let newWallet = userData.wallet || 0;
 
         if (success) {
-            const amountWon = Math.floor(Math.random() * (MAX_WIN - MIN_WIN + 1)) + MIN_WIN;
-            newWallet += amountWon;
+            const amountWon = Math.floor(
+                Math.random() * (MAX_WIN - MIN_WIN + 1)
+            ) + MIN_WIN;
+
+            const result = await changeBalance(client, {
+                guildId,
+                userId,
+                amount: amountWon,
+                balanceType: 'pouch',
+                direction: 'add',
+                transactionType: 'beg_reward',
+                description: 'Successful beg activity reward',
+                idempotencyKey: `beg:${interaction.id}`,
+            });
+
+            const newWallet = result.balances?.pouchBalance;
 
             const successMessages = [
                 `A generous lounge regular tosses **${formatCurrency(amountWon)}** into your pouch.`,
@@ -66,7 +87,9 @@ export default {
 
             replyEmbed = successEmbed(
                 '◈ Spare Crystals Found',
-                successMessages[Math.floor(Math.random() * successMessages.length)]
+                successMessages[
+                    Math.floor(Math.random() * successMessages.length)
+                ]
             ).addFields({
                 name: 'New Pouch Balance',
                 value: formatCurrency(newWallet),
@@ -82,14 +105,14 @@ export default {
 
             replyEmbed = warningEmbed(
                 'Nothing This Time',
-                failMessages[Math.floor(Math.random() * failMessages.length)]
+                failMessages[
+                    Math.floor(Math.random() * failMessages.length)
+                ]
             );
         }
 
-        userData.wallet = newWallet;
-        userData.lastBeg = now;
-        await setEconomyData(client, guildId, userId, userData);
-
-        await InteractionHelper.safeEditReply(interaction, { embeds: [replyEmbed] });
-    }, { command: 'beg' })
+        await InteractionHelper.safeEditReply(interaction, {
+            embeds: [replyEmbed],
+        });
+    }, { command: 'beg' }),
 };
