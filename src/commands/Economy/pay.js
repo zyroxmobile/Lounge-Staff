@@ -1,10 +1,14 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { createEmbed, successEmbed } from '../../utils/embeds.js';
-import { getEconomyData, formatCurrency } from '../../utils/economy.js';
-import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
+import { formatCurrency } from '../../utils/economy.js';
+import { transferPouch } from '../../services/economyTransactionService.js';
+import {
+    withErrorHandling,
+    createError,
+    ErrorTypes,
+} from '../../utils/errorHandler.js';
 import { logger } from '../../utils/logger.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
-import EconomyService from '../../services/economyService.js';
 
 export default {
     data: new SlashCommandBuilder()
@@ -34,19 +38,31 @@ export default {
         const guildId = interaction.guildId;
 
         if (receiver.bot) {
-            throw createError('Cannot pay bot', ErrorTypes.VALIDATION, 'You cannot send Crystals to a bot.');
+            throw createError(
+                'Cannot pay bot',
+                ErrorTypes.VALIDATION,
+                'You cannot send Crystals to a bot.'
+            );
         }
 
         if (receiver.id === senderId) {
-            throw createError('Cannot pay self', ErrorTypes.VALIDATION, 'You cannot send Crystals to yourself.');
+            throw createError(
+                'Cannot pay self',
+                ErrorTypes.VALIDATION,
+                'You cannot send Crystals to yourself.'
+            );
         }
 
-        await EconomyService.transferMoney(client, guildId, senderId, receiver.id, amount);
+        const result = await transferPouch(client, {
+            guildId,
+            fromUserId: senderId,
+            toUserId: receiver.id,
+            amount,
+            description: `Crystal transfer to ${receiver.id}`,
+            idempotencyKey: `pay:${interaction.id}`,
+        });
 
-        const [updatedSenderData, updatedReceiverData] = await Promise.all([
-            getEconomyData(client, guildId, senderId),
-            getEconomyData(client, guildId, receiver.id)
-        ]);
+        const senderBalance = result.senderBalances?.pouchBalance;
 
         const embed = successEmbed(
             '💎 Transfer Complete',
@@ -59,7 +75,7 @@ export default {
             },
             {
                 name: 'Your New Pouch',
-                value: formatCurrency(updatedSenderData.wallet || 0),
+                value: formatCurrency(senderBalance),
                 inline: true,
             }
         ).setFooter({
@@ -67,20 +83,25 @@ export default {
             iconURL: receiver.displayAvatarURL(),
         });
 
-        await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
+        await InteractionHelper.safeEditReply(interaction, {
+            embeds: [embed],
+        });
 
         try {
             const receiverEmbed = createEmbed({
                 title: '◈ Incoming Crystal Transfer',
-                description: `**${interaction.user.username}** sent you **${formatCurrency(amount)}**.`
+                description: `**${interaction.user.username}** sent you **${formatCurrency(amount)}**.`,
             }).addFields({
                 name: 'Your New Pouch',
-                value: formatCurrency(updatedReceiverData.wallet || 0),
+                value: formatCurrency(result.receiverBalances.pouchBalance),
                 inline: true,
             });
-            await receiver.send({ embeds: [receiverEmbed] });
-        } catch (e) {
-            logger.warn(`Could not DM user ${receiver.id}: ${e.message}`);
+
+            await receiver.send({
+                embeds: [receiverEmbed],
+            });
+        } catch (error) {
+            logger.warn(`Could not DM user ${receiver.id}: ${error.message}`);
         }
-    }, { command: 'pay' })
+    }, { command: 'pay' }),
 };
