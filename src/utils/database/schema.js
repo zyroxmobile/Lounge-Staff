@@ -113,7 +113,6 @@ export const tableStatements = [
     FOREIGN KEY (user_id) REFERENCES ${t.users}(id) ON DELETE CASCADE
   )`,
 
-  // Safe, repeatable upgrades for existing PostgreSQL installations.
   `ALTER TABLE ${t.user_levels}
    ADD COLUMN IF NOT EXISTS weekly_xp BIGINT NOT NULL DEFAULT 0`,
 
@@ -131,6 +130,7 @@ export const tableStatements = [
     FOREIGN KEY (guild_id) REFERENCES ${t.guilds}(id) ON DELETE CASCADE
   )`,
 
+  // Legacy economy storage. Retained temporarily during the rebuild.
   `CREATE TABLE IF NOT EXISTS ${t.economy} (
     guild_id VARCHAR(20),
     user_id VARCHAR(20),
@@ -146,6 +146,29 @@ export const tableStatements = [
     PRIMARY KEY (guild_id, user_id),
     FOREIGN KEY (guild_id) REFERENCES ${t.guilds}(id) ON DELETE CASCADE,
     FOREIGN KEY (user_id) REFERENCES ${t.users}(id) ON DELETE CASCADE
+  )`,
+
+  // New authoritative economy account.
+  `CREATE TABLE IF NOT EXISTS ${t.economy_accounts} (
+    guild_id VARCHAR(20) NOT NULL,
+    user_id VARCHAR(20) NOT NULL,
+
+    pouch_balance BIGINT NOT NULL DEFAULT 0
+      CHECK (pouch_balance >= 0),
+
+    bank_balance BIGINT NOT NULL DEFAULT 0
+      CHECK (bank_balance >= 0),
+
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (guild_id, user_id),
+
+    FOREIGN KEY (guild_id)
+      REFERENCES ${t.guilds}(id) ON DELETE CASCADE,
+
+    FOREIGN KEY (user_id)
+      REFERENCES ${t.users}(id) ON DELETE CASCADE
   )`,
 
   `CREATE TABLE IF NOT EXISTS ${t.verification_audit} (
@@ -214,6 +237,7 @@ export const indexStatements = [
   `CREATE INDEX IF NOT EXISTS idx_leveling_activity_reactions ON ${t.leveling_activity_stats}(guild_id, reaction_count DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_leveling_activity_voice_time ON ${t.leveling_activity_stats}(guild_id, voice_time_seconds DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_economy_guild_id ON ${t.economy}(guild_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_economy_accounts_user ON ${t.economy_accounts}(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_verification_audit_guild_id ON ${t.verification_audit}(guild_id)`,
   `CREATE INDEX IF NOT EXISTS idx_verification_audit_user_id ON ${t.verification_audit}(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_verification_audit_created_at ON ${t.verification_audit}(created_at)`,
@@ -239,6 +263,7 @@ export const triggerDefinitions = [
   { name: 'update_user_levels_updated_at', table: t.user_levels },
   { name: 'update_leveling_activity_stats_updated_at', table: t.leveling_activity_stats },
   { name: 'update_economy_updated_at', table: t.economy },
+  { name: 'update_economy_accounts_updated_at', table: t.economy_accounts },
   { name: 'update_application_roles_updated_at', table: t.application_roles },
   { name: 'update_invite_tracking_updated_at', table: t.invite_tracking },
   { name: 'update_guild_users_updated_at', table: t.guild_users },
