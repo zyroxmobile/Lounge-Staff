@@ -1,23 +1,26 @@
 import { getEconomyKey as getEconomyStorageKey } from './database.js';
 import { BotConfig } from '../config/bot.js';
 import { normalizeEconomyData } from './schemas.js';
-import { logger } from './logger.js';
 import { validateDiscordId, validateNumber } from './validation.js';
 import { DEFAULT_ECONOMY_DATA } from './constants.js';
 import { createError, ErrorTypes, wrapServiceBoundary } from './errorHandler.js';
+import { getOrCreateEconomyAccount } from '../services/economyAccountService.js';
+import {
+    getEconomyMetadata,
+    setEconomyMetadata,
+    mutateEconomyMetadata,
+} from '../services/economyMetadataService.js';
+import { changeBalance } from '../services/economyTransactionService.js';
 
 const ECONOMY_CONFIG = BotConfig.economy || {};
 const CURRENCY_CONFIG = ECONOMY_CONFIG.currency || {};
-const BASE_BANK_CAPACITY = ECONOMY_CONFIG.baseBankCapacity || 10000;
-const BANK_CAPACITY_PER_LEVEL = ECONOMY_CONFIG.bankCapacityPerLevel || 5000;
-const ROB_SUCCESS_RATE = typeof ECONOMY_CONFIG.robSuccessRate === 'number'
-    ? ECONOMY_CONFIG.robSuccessRate
-    : 0.4;
+const BASE_BANK_CAPACITY = Number(ECONOMY_CONFIG.baseBankCapacity) || 1000000000;
+const BANK_CAPACITY_PER_LEVEL = Number(ECONOMY_CONFIG.bankCapacityPerLevel) || 5000;
 const COOLDOWNS = ECONOMY_CONFIG.cooldowns || {
     daily: 24 * 60 * 60 * 1000,
     work: 30 * 60 * 1000,
-    crime: 2 * 60 * 60 * 1000,
-    rob: 4 * 60 * 60 * 1000,
+    fish: 45 * 60 * 1000,
+    mine: 60 * 60 * 1000,
 };
 
 export const JOB_TIERS = [
@@ -60,66 +63,38 @@ export const JOB_TIERS = [
 ];
 
 export const SHIFT_TYPES = {
-    standard: {
-        id: 'standard',
-        label: 'Standard Shift',
-        payMultiplier: 1.0,
-        shiftCredit: 1,
-    },
-    night: {
-        id: 'night',
-        label: 'Night Shift',
-        payMultiplier: 1.25,
-        shiftCredit: 1,
-    },
-    rush: {
-        id: 'rush',
-        label: 'Rush Shift',
-        payMultiplier: 1.4,
-        shiftCredit: 2,
-    },
+    standard: { id: 'standard', label: 'Standard Shift', payMultiplier: 1.0, shiftCredit: 1 },
+    night: { id: 'night', label: 'Night Shift', payMultiplier: 1.25, shiftCredit: 1 },
+    rush: { id: 'rush', label: 'Rush Shift', payMultiplier: 1.4, shiftCredit: 2 },
 };
 
 export function getJobTierConfig(tierNumber = 1) {
     const clamped = Math.max(1, Math.min(JOB_TIERS.length, Number(tierNumber) || 1));
-    return JOB_TIERS.find(j => j.tier === clamped) || JOB_TIERS[0];
+    return JOB_TIERS.find((job) => job.tier === clamped) || JOB_TIERS[0];
 }
 
 export function getShiftTypeConfig(shiftKey) {
     const key = String(shiftKey || '').toLowerCase();
     if (SHIFT_TYPES[key]) return SHIFT_TYPES[key];
     const hour = new Date().getHours();
-    if (hour >= 22 || hour < 6) return SHIFT_TYPES.night;
-    return SHIFT_TYPES.standard;
+    return hour >= 22 || hour < 6 ? SHIFT_TYPES.night : SHIFT_TYPES.standard;
 }
 
 export function getEconomyKey(guildId, userId) {
     const validGuildId = validateDiscordId(guildId, 'guildId');
     const validUserId = validateDiscordId(userId, 'userId');
-
-    if (!validGuildId || !validUserId) {
-        throw new Error('Invalid guild ID or user ID');
-    }
-
+    if (!validGuildId || !validUserId) throw new Error('Invalid guild ID or user ID');
     return getEconomyStorageKey(validGuildId, validUserId);
 }
 
 export function getMaxBankCapacity(userData) {
     if (!userData) return BASE_BANK_CAPACITY;
-
-    const bankLevel = userData.bankLevel || 0;
+    const bankLevel = Number(userData.bankLevel) || 0;
     let capacity = BASE_BANK_CAPACITY + (bankLevel * BANK_CAPACITY_PER_LEVEL);
-
     const upgrades = userData.upgrades || {};
     const inventory = userData.inventory || {};
-
-    if (upgrades['bank_upgrade_1']) {
-        capacity = Math.floor(capacity * 1.5);
-    }
-
-    const bankNotes = inventory['bank_note'] || 0;
-    capacity += (bankNotes * 10000);
-
+    if (upgrades.bank_upgrade_1) capacity = Math.floor(capacity * 1.5);
+    capacity += (Number(inventory.bank_note) || 0) * 10000;
     return capacity;
 }
 
@@ -135,188 +110,129 @@ export function formatCurrency(amount) {
     const plural = CURRENCY_CONFIG.namePlural || `${singular}s`;
     const unitLabel = Math.abs(safeAmount) === 1 ? singular : plural;
     const symbol = (CURRENCY_CONFIG.symbol || '').trim();
-    const prefix = symbol ? `${symbol} ` : '';
-
-    return `${prefix}${safeAmount.toLocaleString()} ${unitLabel}`;
+    return `${symbol ? `${symbol} ` : ''}${safeAmount.toLocaleString()} ${unitLabel}`;
 }
 
+/**
+ * Reads non-balance economy metadata plus the authoritative PostgreSQL account.
+ * Database errors are intentionally allowed to propagate; a database outage
+ * must never look like a fresh zero-balance member.
+ */
 export async function getEconomyData(client, guildId, userId) {
-    try {
-        if (!client.db || typeof client.db.get !== 'function') {
-            throw new Error('Database not available');
-        }
-
-        const key = getEconomyKey(guildId, userId);
-        const data = await client.db.get(key, {});
-        const defaults = {
-            ...DEFAULT_ECONOMY_DATA,
-            wallet: ECONOMY_CONFIG.startingBalance ?? DEFAULT_ECONOMY_DATA.wallet,
-            jobTier: 1,
-            jobRole: null,
-            shiftsCompleted: 0,
-            shiftDays: 0,
-            lastShiftDayKey: null,
-            lastWork: 0,
-            dailyStreak: 0,
-            lastDaily: 0,
-        };
-
-        return { ...defaults, ...normalizeEconomyData(data, defaults) };
-    } catch (error) {
-        logger.error(`Error getting economy data for user ${userId}`, error);
-        return {
-            ...DEFAULT_ECONOMY_DATA,
-            ...normalizeEconomyData({}, DEFAULT_ECONOMY_DATA),
-            jobTier: 1,
-            jobRole: null,
-            shiftsCompleted: 0,
-            shiftDays: 0,
-            lastShiftDayKey: null,
-            lastWork: 0,
-            dailyStreak: 0,
-            lastDaily: 0,
-        };
-    }
+    const account = await getOrCreateEconomyAccount(client, guildId, userId);
+    const storedMetadata = await getEconomyMetadata(client, guildId, userId);
+    const defaults = {
+        ...DEFAULT_ECONOMY_DATA,
+        wallet: Number(ECONOMY_CONFIG.startingBalance) || 0,
+        jobTier: 1,
+        jobRole: null,
+        shiftsCompleted: 0,
+        shiftDays: 0,
+        lastShiftDayKey: null,
+        lastWork: 0,
+        lastFish: 0,
+        lastMine: 0,
+        dailyStreak: 0,
+        lastDaily: 0,
+        inventory: {},
+        upgrades: {},
+        cooldowns: {},
+    };
+    const normalized = normalizeEconomyData(storedMetadata, defaults);
+    return {
+        ...defaults,
+        ...normalized,
+        wallet: account.pouchBalance,
+        bank: account.bankBalance,
+        pouchBalance: account.pouchBalance,
+        bankBalance: account.bankBalance,
+    };
 }
 
+/** Compatibility writer for metadata only. wallet/bank fields are ignored. */
 export async function setEconomyData(client, guildId, userId, data) {
-    try {
-        if (!client.db || typeof client.db.set !== 'function') {
-            throw new Error('Database not available');
-        }
-
-        const key = getEconomyKey(guildId, userId);
-        const normalized = { ...data, ...normalizeEconomyData(data, DEFAULT_ECONOMY_DATA) };
-        await client.db.set(key, normalized);
-        return true;
-    } catch (error) {
-        logger.error(`Error saving economy data for user ${userId}`, error);
-        return false;
-    }
+    return setEconomyMetadata(client, guildId, userId, data);
 }
 
 export async function updateBalance(client, guildId, userId, options = {}) {
-    const data = await getEconomyData(client, guildId, userId);
-
-    if (options.wallet !== undefined) {
-        data.wallet = Math.max(0, (data.wallet || 0) + options.wallet);
+    if (options.wallet !== undefined && options.wallet !== 0) {
+        const delta = Number(options.wallet);
+        if (!Number.isSafeInteger(delta)) {
+            throw createError('Invalid balance delta', ErrorTypes.VALIDATION, 'Crystal changes must be whole numbers.');
+        }
+        await changeBalance(client, {
+            guildId,
+            userId,
+            amount: Math.abs(delta),
+            balanceType: 'pouch',
+            direction: delta > 0 ? 'add' : 'remove',
+            transactionType: delta > 0 ? 'balance_add' : 'balance_remove',
+            description: 'Economy balance utility update',
+        });
     }
 
-    if (options.bank !== undefined) {
-        const maxBank = getMaxBankCapacity(data);
-        data.bank = Math.min(Math.max(0, (data.bank || 0) + options.bank), maxBank);
+    if (options.bank !== undefined && options.bank !== 0) {
+        const delta = Number(options.bank);
+        if (!Number.isSafeInteger(delta)) {
+            throw createError('Invalid bank delta', ErrorTypes.VALIDATION, 'Bank changes must be whole numbers.');
+        }
+        let maxBank = null;
+        if (delta > 0) {
+            maxBank = getMaxBankCapacity(await getEconomyData(client, guildId, userId));
+        }
+        await changeBalance(client, {
+            guildId,
+            userId,
+            amount: Math.abs(delta),
+            balanceType: 'bank',
+            direction: delta > 0 ? 'add' : 'remove',
+            transactionType: delta > 0 ? 'bank_add' : 'bank_remove',
+            description: 'Economy bank utility update',
+            maxBalance: maxBank,
+        });
     }
 
     if (options.xp !== undefined) {
-        data.xp = Math.max(0, (data.xp || 0) + options.xp);
-
-        const xpNeeded = Math.floor(5 * Math.pow(data.level || 1, 2) + 50 * (data.level || 1) + 100);
-        if (data.xp >= xpNeeded) {
-            data.xp -= xpNeeded;
-            data.level = (data.level || 1) + 1;
-            data.leveledUp = true;
+        const xpDelta = Number(options.xp);
+        if (!Number.isSafeInteger(xpDelta)) {
+            throw createError('Invalid economy XP delta', ErrorTypes.VALIDATION, 'Economy XP changes must be whole numbers.');
         }
+        await mutateEconomyMetadata(client, guildId, userId, (current) => {
+            const data = { ...current, xp: Math.max(0, (Number(current.xp) || 0) + xpDelta) };
+            const xpNeeded = Math.floor(5 * Math.pow(data.level || 1, 2) + 50 * (data.level || 1) + 100);
+            if (data.xp >= xpNeeded) {
+                data.xp -= xpNeeded;
+                data.level = (data.level || 1) + 1;
+                data.leveledUp = true;
+            }
+            return data;
+        });
     }
 
-    await setEconomyData(client, guildId, userId, data);
-    return data;
+    return getEconomyData(client, guildId, userId);
 }
 
 export function checkCooldown(userData, action) {
     const cooldownTime = COOLDOWNS[action] || 0;
-    const lastUsed = userData[`last${action.charAt(0).toUpperCase() + action.slice(1)}`] || 0;
-    const now = Date.now();
-    const remaining = Math.max(0, (lastUsed + cooldownTime) - now);
-
+    const lastUsed = userData[`last${action.charAt(0).toUpperCase()}${action.slice(1)}`] || 0;
+    const remaining = Math.max(0, (lastUsed + cooldownTime) - Date.now());
     return {
         onCooldown: remaining > 0,
         remaining,
-        formatted: formatCooldown(remaining)
+        formatted: formatCooldown(remaining),
     };
 }
 
 function formatCooldown(ms) {
     if (ms < 1000) return 'now';
-
     const seconds = Math.floor(ms / 1000);
     const minutes = Math.floor(seconds / 60);
     const hours = Math.floor(minutes / 60);
     const days = Math.floor(hours / 24);
-
     if (days > 0) return `${days}d ${hours % 24}h`;
     if (hours > 0) return `${hours}h ${minutes % 60}m`;
     if (minutes > 0) return `${minutes}m ${seconds % 60}s`;
     return `${seconds}s`;
-}
-
-export function getCrimeOutcome() {
-    const outcomes = [
-        {
-            success: true,
-            amount: Math.floor(Math.random() * 450) + 150,
-            message: 'You slipped past the guards and claimed {amount}!'
-        },
-        {
-            success: true,
-            amount: Math.floor(Math.random() * 300) + 100,
-            message: 'You lifted a loose pouch of {amount} from the shadows!'
-        },
-        {
-            success: true,
-            amount: Math.floor(Math.random() * 600) + 200,
-            message: 'You bypassed the vault lock and pocketed {amount}!'
-        },
-        {
-            success: false,
-            fine: Math.floor(Math.random() * 250) + 100,
-            message: 'You were caught red-handed and paid a fine of {fine}!'
-        },
-        {
-            success: false,
-            fine: Math.floor(Math.random() * 300) + 120,
-            message: 'Lounge security intercepted you! You paid {fine} to settle things.'
-        },
-        {
-            success: false,
-            fine: 0,
-            message: 'Your attempt failed, but you slipped away unnoticed!'
-        }
-    ];
-
-    return outcomes[Math.floor(Math.random() * outcomes.length)];
-}
-
-export function getRobOutcome(targetBalance) {
-    if (targetBalance <= 0) {
-        return {
-            success: false,
-            amount: 0,
-            message: 'The target has no crystals to steal!'
-        };
-    }
-
-    const success = Math.random() < ROB_SUCCESS_RATE;
-
-    if (success) {
-        const amount = Math.min(
-            Math.floor(Math.random() * (targetBalance * 0.3)) + 1,
-            targetBalance
-        );
-
-        return {
-            success: true,
-            amount,
-            message: `You successfully pilfered {amount} from them!`
-        };
-    }
-
-    const fine = Math.floor(Math.random() * 350) + 150;
-    return {
-        success: false,
-        amount: 0,
-        fine,
-        message: `You got caught! You had to pay a fine of {fine}.`
-    };
 }
 
 export function formatShopItem(item, index) {
@@ -324,106 +240,79 @@ export function formatShopItem(item, index) {
     return `**${index + 1}.** ${prefix}**${item.name}** — ${formatCurrency(item.price)}\n${item.description}\n`;
 }
 
-export const addMoney = wrapServiceBoundary(async function addMoney(client, guildId, userId, amount, type = 'wallet') {
-    const validAmount = validateNumber(amount, 'amount');
-    if (validAmount === null || validAmount <= 0) {
-        throw createError(
-            'Invalid amount',
-            ErrorTypes.VALIDATION,
-            'Amount must be a positive number.',
-            { guildId, userId, amount, operation: 'addMoney' }
-        );
+function validateMoneyAmount(amount) {
+    const value = validateNumber(amount, 'amount');
+    if (!Number.isSafeInteger(value) || value <= 0) {
+        throw createError('Invalid amount', ErrorTypes.VALIDATION, 'Amount must be a positive whole number.');
     }
+    return value;
+}
 
-    if (type !== 'wallet' && type !== 'bank') {
-        throw createError(
-            'Invalid money type',
-            ErrorTypes.VALIDATION,
-            'Type must be "wallet" or "bank".',
-            { guildId, userId, type, operation: 'addMoney' }
-        );
+export const addMoney = wrapServiceBoundary(async function addMoney(
+    client,
+    guildId,
+    userId,
+    amount,
+    type = 'wallet',
+    idempotencyKey = null
+) {
+    const validAmount = validateMoneyAmount(amount);
+    if (!['wallet', 'pouch', 'bank'].includes(type)) {
+        throw createError('Invalid money type', ErrorTypes.VALIDATION, 'Type must be "wallet", "pouch" or "bank".');
     }
-
-    const userData = await getEconomyData(client, guildId, userId);
-
-    if (type === 'bank') {
-        const maxBank = getMaxBankCapacity(userData);
-        if ((userData.bank || 0) + validAmount > maxBank) {
-            throw createError(
-                'Bank capacity exceeded',
-                ErrorTypes.VALIDATION,
-                `Bank capacity exceeded. Current: ${formatCurrency(userData.bank || 0)}, Max: ${formatCurrency(maxBank)}.`,
-                { guildId, userId, current: userData.bank || 0, max: maxBank, operation: 'addMoney' }
-            );
-        }
-        userData.bank = (userData.bank || 0) + validAmount;
-    } else {
-        userData.wallet = (userData.wallet || 0) + validAmount;
-    }
-
-    await setEconomyData(client, guildId, userId, userData);
-
-    return {
-        newBalance: type === 'bank' ? userData.bank : userData.wallet,
-        ...(type === 'bank' ? { maxBank: getMaxBankCapacity(userData) } : {}),
-    };
+    const balanceType = type === 'bank' ? 'bank' : 'pouch';
+    let maxBank = null;
+    if (balanceType === 'bank') maxBank = getMaxBankCapacity(await getEconomyData(client, guildId, userId));
+    const result = await changeBalance(client, {
+        guildId,
+        userId,
+        amount: validAmount,
+        balanceType,
+        direction: 'add',
+        transactionType: 'admin_add',
+        description: 'Administrator economy adjustment',
+        idempotencyKey,
+        maxBalance: maxBank,
+    });
+    const newBalance = balanceType === 'bank'
+        ? result.balances.bankBalance
+        : result.balances.pouchBalance;
+    return { newBalance, ...(balanceType === 'bank' ? { maxBank } : {}) };
 }, {
     service: 'economy',
     operation: 'addMoney',
-    userMessage: 'Failed to add crystals. Please try again.',
+    userMessage: 'Failed to add Crystals. Please try again.',
 });
 
-export const removeMoney = wrapServiceBoundary(async function removeMoney(client, guildId, userId, amount, type = 'wallet') {
-    const validAmount = validateNumber(amount, 'amount');
-    if (validAmount === null || validAmount <= 0) {
-        throw createError(
-            'Invalid amount',
-            ErrorTypes.VALIDATION,
-            'Amount must be a positive number.',
-            { guildId, userId, amount, operation: 'removeMoney' }
-        );
+export const removeMoney = wrapServiceBoundary(async function removeMoney(
+    client,
+    guildId,
+    userId,
+    amount,
+    type = 'wallet',
+    idempotencyKey = null
+) {
+    const validAmount = validateMoneyAmount(amount);
+    if (!['wallet', 'pouch', 'bank'].includes(type)) {
+        throw createError('Invalid money type', ErrorTypes.VALIDATION, 'Type must be "wallet", "pouch" or "bank".');
     }
-
-    if (type !== 'wallet' && type !== 'bank') {
-        throw createError(
-            'Invalid money type',
-            ErrorTypes.VALIDATION,
-            'Type must be "wallet" or "bank".',
-            { guildId, userId, type, operation: 'removeMoney' }
-        );
-    }
-
-    const userData = await getEconomyData(client, guildId, userId);
-
-    if (type === 'bank') {
-        if ((userData.bank || 0) < validAmount) {
-            throw createError(
-                'Insufficient bank funds',
-                ErrorTypes.VALIDATION,
-                `Insufficient crystals in bank. You have ${formatCurrency(userData.bank || 0)}, need ${formatCurrency(validAmount)}.`,
-                { guildId, userId, current: userData.bank || 0, required: validAmount, operation: 'removeMoney' }
-            );
-        }
-        userData.bank = (userData.bank || 0) - validAmount;
-    } else {
-        if ((userData.wallet || 0) < validAmount) {
-            throw createError(
-                'Insufficient wallet funds',
-                ErrorTypes.VALIDATION,
-                `Insufficient crystals in wallet. You have ${formatCurrency(userData.wallet || 0)}, need ${formatCurrency(validAmount)}.`,
-                { guildId, userId, current: userData.wallet || 0, required: validAmount, operation: 'removeMoney' }
-            );
-        }
-        userData.wallet = (userData.wallet || 0) - validAmount;
-    }
-
-    await setEconomyData(client, guildId, userId, userData);
-
-    return {
-        newBalance: type === 'bank' ? userData.bank : userData.wallet,
-    };
+    const balanceType = type === 'bank' ? 'bank' : 'pouch';
+    const result = await changeBalance(client, {
+        guildId,
+        userId,
+        amount: validAmount,
+        balanceType,
+        direction: 'remove',
+        transactionType: 'admin_remove',
+        description: 'Administrator economy adjustment',
+        idempotencyKey,
+    });
+    const newBalance = balanceType === 'bank'
+        ? result.balances.bankBalance
+        : result.balances.pouchBalance;
+    return { newBalance };
 }, {
     service: 'economy',
     operation: 'removeMoney',
-    userMessage: 'Failed to remove crystals. Please try again.',
+    userMessage: 'Failed to remove Crystals. Please try again.',
 });
