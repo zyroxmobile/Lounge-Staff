@@ -1,4 +1,3 @@
-
 /**
  * Command Aliases Configuration
  * Contains aliases for retained Core, Economy, and Leveling commands.
@@ -37,12 +36,8 @@ export const commandAliases = {
     items: 'inventory',
 
     fish: 'fish',
-    heist: 'heist',
     mine: 'mine',
     scavenge: 'scavenge',
-
-    eleaderboard: 'eleaderboard',
-    elb: 'eleaderboard',
 
     // Leveling
     rank: 'rank',
