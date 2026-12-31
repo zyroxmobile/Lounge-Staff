@@ -161,6 +161,33 @@ export const tableStatements = [
     FOREIGN KEY (user_id) REFERENCES ${t.users}(id) ON DELETE CASCADE
   )`,
 
+  // Persistent, append-only economy transaction ledger.
+  `CREATE TABLE IF NOT EXISTS ${t.economy_transactions} (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id VARCHAR(20) NOT NULL,
+    user_id VARCHAR(20) NOT NULL,
+    transaction_type VARCHAR(80) NOT NULL,
+    amount BIGINT NOT NULL CHECK (amount > 0),
+    balance_type VARCHAR(10) NOT NULL
+      CHECK (balance_type IN ('pouch', 'bank')),
+    related_user_id VARCHAR(20),
+    description VARCHAR(500),
+    idempotency_key VARCHAR(150),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    FOREIGN KEY (guild_id, user_id)
+      REFERENCES ${t.economy_accounts}(guild_id, user_id)
+      ON DELETE CASCADE,
+
+    FOREIGN KEY (guild_id, related_user_id)
+      REFERENCES ${t.economy_accounts}(guild_id, user_id)
+      ON DELETE SET NULL
+  )`,
+
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_economy_transactions_idempotency
+   ON ${t.economy_transactions}(guild_id, idempotency_key)
+   WHERE idempotency_key IS NOT NULL`,
+
   `CREATE TABLE IF NOT EXISTS ${t.verification_audit} (
     id SERIAL PRIMARY KEY,
     guild_id VARCHAR(20) NOT NULL,
@@ -228,6 +255,11 @@ export const indexStatements = [
   `CREATE INDEX IF NOT EXISTS idx_leveling_activity_voice_time ON ${t.leveling_activity_stats}(guild_id, voice_time_seconds DESC)`,
   `CREATE INDEX IF NOT EXISTS idx_economy_guild_id ON ${t.economy}(guild_id)`,
   `CREATE INDEX IF NOT EXISTS idx_economy_accounts_guild_user ON ${t.economy_accounts}(guild_id, user_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_economy_transactions_member
+   ON ${t.economy_transactions}(guild_id, user_id, created_at DESC)`,
+  `CREATE INDEX IF NOT EXISTS idx_economy_transactions_related_user
+   ON ${t.economy_transactions}(guild_id, related_user_id)
+   WHERE related_user_id IS NOT NULL`,
   `CREATE INDEX IF NOT EXISTS idx_verification_audit_guild_id ON ${t.verification_audit}(guild_id)`,
   `CREATE INDEX IF NOT EXISTS idx_verification_audit_user_id ON ${t.verification_audit}(user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_verification_audit_created_at ON ${t.verification_audit}(created_at)`,
