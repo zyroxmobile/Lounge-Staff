@@ -16,37 +16,31 @@ import { InteractionHelper } from '../../../utils/interactionHelper.js';
 import { successEmbed } from '../../../utils/embeds.js';
 import { logger } from '../../../utils/logger.js';
 import { TitanBotError, ErrorTypes, replyUserError } from '../../../utils/errorHandler.js';
-import { getEconomyPrefix } from '../../../utils/database.js';
+import { pgConfig } from '../../../config/database/postgres.js';
 import { addMoney, removeMoney } from '../../../utils/economy.js';
 
 async function buildDashboardEmbed(guild, client) {
     const currencySymbol = BotConfig.economy.currency.symbol;
     const currencyName = BotConfig.economy.currency.name;
-
-    let totalInCirculation = 0;
-    let userCount = 0;
-
-    try {
-        const economyKeys = await client.db.list(getEconomyPrefix(guild.id));
-
-        if (economyKeys && economyKeys.length > 0) {
-            for (const key of economyKeys) {
-                const userId = key.split(':').pop();
-
-                const member = await guild.members.fetch(userId).catch(() => null);
-                if (member?.user?.bot) continue;
-
-                const userData = await client.db.get(key, {});
-                if (userData) {
-                    totalInCirculation += (userData.wallet || 0) + (userData.bank || 0);
-                    userCount++;
-                }
-            }
-        }
-    } catch (error) {
-        logger.error('Error calculating economy stats:', error);
+    const pool = client?.db?.pool;
+    if (!pool || typeof pool.query !== 'function') {
+        throw new TitanBotError(
+            'PostgreSQL economy account pool unavailable',
+            ErrorTypes.DATABASE,
+            'The economy dashboard is temporarily unavailable because the database connection is unavailable.'
+        );
     }
 
+    const accountTable = pgConfig.tables.economy_accounts;
+    const result = await pool.query(
+        `SELECT COUNT(*)::bigint AS account_count,
+                COALESCE(SUM(pouch_balance + bank_balance), 0)::numeric AS total_in_circulation
+         FROM ${accountTable}
+         WHERE guild_id = $1`,
+        [guild.id]
+    );
+    const totalInCirculation = Number(result.rows[0]?.total_in_circulation || 0);
+    const userCount = Number(result.rows[0]?.account_count || 0);
     const avgBalance = userCount > 0 ? Math.floor(totalInCirculation / userCount) : 0;
 
     return new EmbedBuilder()
@@ -55,8 +49,8 @@ async function buildDashboardEmbed(guild, client) {
         .setColor(getColor('economy'))
         .addFields(
             { name: 'Total in Circulation', value: `\`${currencySymbol}${totalInCirculation.toLocaleString()}\``, inline: true },
-            { name: 'Active Users', value: `\`${userCount.toLocaleString()}\``, inline: true },
-            { name: 'Average Balance', value: `\`${currencySymbol}${avgBalance.toLocaleString()}\``, inline: true },
+            { name: 'Accounts', value: `\`${userCount.toLocaleString()}\``, inline: true },
+            { name: 'Average Net Worth', value: `\`${currencySymbol}${avgBalance.toLocaleString()}\``, inline: true },
             { name: 'Currency Symbol', value: `\`${currencySymbol}\``, inline: true },
             { name: 'Currency Name', value: `\`${currencyName}\``, inline: true },
         )
@@ -190,9 +184,9 @@ async function handleAdjustCurrency(selectInteraction, rootInteraction, guild, c
 
     const typeInput = new TextInputBuilder()
         .setCustomId('type')
-        .setLabel('Type (wallet or bank)')
+        .setLabel('Type (pouch or bank)')
         .setStyle(TextInputStyle.Short)
-        .setPlaceholder('wallet')
+        .setPlaceholder('pouch')
         .setMinLength(1)
         .setMaxLength(6)
         .setRequired(true);
@@ -215,16 +209,17 @@ async function handleAdjustCurrency(selectInteraction, rootInteraction, guild, c
     if (!submitted) return;
 
     const userId = submitted.fields.getField('target_user').values[0];
-    const amount = parseInt(submitted.fields.getTextInputValue('amount').trim(), 10);
+    const amountText = submitted.fields.getTextInputValue('amount').trim();
+    const amount = /^\d+$/.test(amountText) ? Number(amountText) : NaN;
     const type = submitted.fields.getTextInputValue('type').trim().toLowerCase();
 
-    if (isNaN(amount) || amount <= 0) {
-        await replyUserError(submitted, { type: ErrorTypes.VALIDATION, message: 'Amount must be a positive number.' });
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
+        await replyUserError(submitted, { type: ErrorTypes.VALIDATION, message: 'Amount must be a positive whole number within the safe numeric range.' });
         return;
     }
 
-    if (type !== 'wallet' && type !== 'bank') {
-        await replyUserError(submitted, { type: ErrorTypes.VALIDATION, message: 'Type must be either "wallet" or "bank".' });
+    if (type !== 'wallet' && type !== 'pouch' && type !== 'bank') {
+        await replyUserError(submitted, { type: ErrorTypes.VALIDATION, message: 'Type must be either "pouch" or "bank".' });
         return;
     }
 
@@ -240,15 +235,15 @@ async function handleAdjustCurrency(selectInteraction, rootInteraction, guild, c
     }
 
     const { newBalance } = isAdd
-        ? await addMoney(client, guild.id, userId, amount, type)
-        : await removeMoney(client, guild.id, userId, amount, type);
+        ? await addMoney(client, guild.id, userId, amount, type, `economy-dashboard:${submitted.id}`)
+        : await removeMoney(client, guild.id, userId, amount, type, `economy-dashboard:${submitted.id}`);
 
     const currencySymbol = BotConfig.economy.currency.symbol;
 
     await submitted.reply({
         embeds: [successEmbed(
             isAdd ? 'Crystals Added' : 'Crystals Removed',
-            `Successfully ${isAdd ? 'added' : 'removed'} **${currencySymbol}${amount.toLocaleString()}** ${isAdd ? 'to' : 'from'} ${member.user.tag}'s ${type}.\n**New Balance:** ${currencySymbol}${newBalance.toLocaleString()}`
+            `Successfully ${isAdd ? 'added' : 'removed'} **${currencySymbol}${amount.toLocaleString()}** ${isAdd ? 'to' : 'from'} ${member.user.tag}'s ${type}.\n**New ${type === 'bank' ? 'Bank' : 'Pouch'} Balance:** ${currencySymbol}${newBalance.toLocaleString()}`
         )],
         flags: MessageFlags.Ephemeral,
     });
