@@ -103,19 +103,18 @@ export default {
             );
         }
 
-        await depositFunds(
+        const transaction = await depositFunds(
             client,
             guildId,
             userId,
             depositAmount,
-            `deposit:${interaction.id}`
+            `deposit:${interaction.id}`,
+            maxBank
         );
-
-        const updatedAccount = await getOrCreateEconomyAccount(
-            client,
-            guildId,
-            userId
-        );
+        const updatedAccount = {
+            pouchBalance: transaction.balances.pouchBalance,
+            bankBalance: transaction.balances.bankBalance,
+        };
 
         const embed = successEmbed(
             '🏦 Deposit Successful',
