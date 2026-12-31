@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import pg from 'pg';
+import { resolvePostgresPoolConfig } from '../src/config/database/postgres.js';
 import { logger } from '../src/utils/logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -16,23 +17,27 @@ function parseArgs(argv) {
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index];
+
     if (!token.startsWith('--')) {
       continue;
     }
 
-    const [rawKey, inlineValue] = token.slice(2).split('=');
-    if (typeof inlineValue !== 'undefined') {
-      args[rawKey] = inlineValue;
+    const separatorIndex = token.indexOf('=');
+
+    if (separatorIndex !== -1) {
+      args[token.slice(2, separatorIndex)] = token.slice(separatorIndex + 1);
       continue;
     }
 
+    const key = token.slice(2);
     const nextToken = argv[index + 1];
+
     if (!nextToken || nextToken.startsWith('--')) {
-      args[rawKey] = true;
+      args[key] = true;
       continue;
     }
 
-    args[rawKey] = nextToken;
+    args[key] = nextToken;
     index += 1;
   }
 
@@ -46,14 +51,17 @@ function ensureCommand(command) {
     shell: process.platform === 'win32'
   });
 
-  if (result.status !== 0) {
-    throw new Error(`${command} is required but was not found in PATH.`);
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `${command} is required but could not be executed. Make sure PostgreSQL command-line tools are installed and available in PATH.`
+    );
   }
 }
 
 function createTimestamp() {
   const now = new Date();
   const pad = (value) => String(value).padStart(2, '0');
+
   return `${now.getUTCFullYear()}${pad(now.getUTCMonth() + 1)}${pad(now.getUTCDate())}${pad(now.getUTCHours())}${pad(now.getUTCMinutes())}${pad(now.getUTCSeconds())}`;
 }
 
@@ -64,8 +72,16 @@ function runCommand(command, args) {
     shell: process.platform === 'win32'
   });
 
+  if (result.error) {
+    throw new Error(`${command} could not be executed: ${result.error.message}`);
+  }
+
   if (result.status !== 0) {
-    throw new Error(`${command} failed: ${result.stderr || result.stdout || 'Unknown error'}`);
+    throw new Error(
+      `${command} failed with exit code ${result.status}: ${
+        result.stderr || result.stdout || 'Unknown error'
+      }`
+    );
   }
 
   return result.stdout;
@@ -77,19 +93,46 @@ async function pruneBackups(backupDir, retentionDays) {
   }
 
   const entries = await readdir(backupDir, { withFileTypes: true });
-  const cutoff = Date.now() - (retentionDays * 24 * 60 * 60 * 1000);
+  const cutoff = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
 
   for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.dump')) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.dump')) {
       continue;
     }
 
     const fullPath = path.join(backupDir, entry.name);
     const fileStats = await stat(fullPath);
+
     if (fileStats.mtimeMs < cutoff) {
       await unlink(fullPath);
     }
   }
+}
+
+function getSourceDatabaseUrl() {
+  const databaseUrl = String(
+    process.env.POSTGRES_URL || process.env.DATABASE_URL || ''
+  ).trim();
+
+  if (!databaseUrl) {
+    throw new Error(
+      'Missing database URL. Set POSTGRES_URL or DATABASE_URL.'
+    );
+  }
+
+  let parsed;
+
+  try {
+    parsed = new URL(databaseUrl);
+  } catch {
+    throw new Error('The configured PostgreSQL database URL is invalid.');
+  }
+
+  if (!['postgres:', 'postgresql:'].includes(parsed.protocol)) {
+    throw new Error('The database URL must use PostgreSQL.');
+  }
+
+  return databaseUrl;
 }
 
 function buildDatabaseUrlWithName(databaseUrl, databaseName) {
@@ -98,16 +141,33 @@ function buildDatabaseUrlWithName(databaseUrl, databaseName) {
   return parsed.toString();
 }
 
-async function run() {
-  const args = parseArgs(process.argv.slice(2));
-  const sourceDatabaseUrl = process.env.POSTGRES_URL;
-  if (!sourceDatabaseUrl) {
-    throw new Error('Missing required environment variable: POSTGRES_URL');
+function quoteGeneratedIdentifier(identifier) {
+  if (!/^[a-zA-Z0-9_]+$/.test(identifier)) {
+    throw new Error('Invalid generated database identifier.');
   }
 
-  const keepDrillDatabase = args['keep-db'] === true || args['keep-db'] === 'true';
-  const retentionDays = Number.parseInt(args['retention-days'] || process.env.BACKUP_RETENTION_DAYS || '14', 10);
-  const backupDir = path.resolve(args['backup-dir'] || process.env.BACKUP_DIR || path.join(process.cwd(), 'backups'));
+  return `"${identifier}"`;
+}
+
+async function run() {
+  const args = parseArgs(process.argv.slice(2));
+  const sourceDatabaseUrl = getSourceDatabaseUrl();
+
+  const keepDrillDatabase =
+    args['keep-db'] === true || args['keep-db'] === 'true';
+
+  const retentionDays = Number.parseInt(
+    args['retention-days'] ||
+      process.env.BACKUP_RETENTION_DAYS ||
+      '14',
+    10
+  );
+
+  const backupDir = path.resolve(
+    args['backup-dir'] ||
+      process.env.BACKUP_DIR ||
+      path.join(process.cwd(), 'backups')
+  );
 
   ensureCommand('pg_dump');
   ensureCommand('pg_restore');
@@ -117,10 +177,25 @@ async function run() {
   const stamp = createTimestamp();
   const backupPath = path.join(backupDir, `restore-drill-${stamp}.dump`);
   const drillDatabaseName = `titanbot_restore_drill_${stamp}`;
-  const maintenanceUrl = buildDatabaseUrlWithName(sourceDatabaseUrl, 'postgres');
-  const drillDatabaseUrl = buildDatabaseUrlWithName(sourceDatabaseUrl, drillDatabaseName);
 
-  const maintenancePool = new Pool({ connectionString: maintenanceUrl });
+  const maintenanceUrl = buildDatabaseUrlWithName(
+    sourceDatabaseUrl,
+    'postgres'
+  );
+
+  const drillDatabaseUrl = buildDatabaseUrlWithName(
+    sourceDatabaseUrl,
+    drillDatabaseName
+  );
+
+  const basePoolConfig = resolvePostgresPoolConfig();
+
+  const maintenancePool = new Pool({
+    ...basePoolConfig,
+    connectionString: maintenanceUrl
+  });
+
+  let drillDatabaseCreated = false;
 
   logger.info('Starting restore drill', {
     event: 'restore_drill.start',
@@ -137,14 +212,26 @@ async function run() {
       sourceDatabaseUrl
     ]);
 
+    const backupStats = await stat(backupPath);
+
+    if (!backupStats.isFile() || backupStats.size <= 0) {
+      throw new Error('Restore drill backup was not created correctly.');
+    }
+
     const createClient = await maintenancePool.connect();
+
     try {
-      await createClient.query(`CREATE DATABASE "${drillDatabaseName}" TEMPLATE template0`);
+      await createClient.query(
+        `CREATE DATABASE ${quoteGeneratedIdentifier(drillDatabaseName)} TEMPLATE template0`
+      );
+
+      drillDatabaseCreated = true;
     } finally {
       createClient.release();
     }
 
     runCommand('pg_restore', [
+      '--exit-on-error',
       '--clean',
       '--if-exists',
       '--no-owner',
@@ -154,22 +241,35 @@ async function run() {
       backupPath
     ]);
 
-    const verifyPool = new Pool({ connectionString: drillDatabaseUrl });
+    const verifyPool = new Pool({
+      ...basePoolConfig,
+      connectionString: drillDatabaseUrl
+    });
+
     try {
       const tableCount = await verifyPool.query(
-        `SELECT COUNT(*)::int AS value FROM information_schema.tables WHERE table_schema = 'public'`
+        `SELECT COUNT(*)::int AS value
+         FROM information_schema.tables
+         WHERE table_schema = 'public'`
       );
 
       const migrationTableCount = await verifyPool.query(
-        `SELECT COUNT(*)::int AS value FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'schema_migrations'`
+        `SELECT COUNT(*)::int AS value
+         FROM information_schema.tables
+         WHERE table_schema = 'public'
+           AND table_name = 'schema_migrations'`
       );
 
-      if (tableCount.rows[0]?.value <= 0) {
-        throw new Error('Restore drill verification failed: no public tables restored.');
+      if (Number(tableCount.rows[0]?.value || 0) <= 0) {
+        throw new Error(
+          'Restore drill verification failed: no public tables were restored.'
+        );
       }
 
-      if (migrationTableCount.rows[0]?.value <= 0) {
-        throw new Error('Restore drill verification failed: schema_migrations table missing.');
+      if (Number(migrationTableCount.rows[0]?.value || 0) <= 0) {
+        throw new Error(
+          'Restore drill verification failed: schema_migrations table is missing.'
+        );
       }
     } finally {
       await verifyPool.end();
@@ -180,22 +280,35 @@ async function run() {
       drillDatabaseName,
       backupPath
     });
-  } finally {
-    if (!keepDrillDatabase) {
-      const dropClient = await maintenancePool.connect();
-      try {
-        await dropClient.query(
-          `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()`,
-          [drillDatabaseName]
-        );
-        await dropClient.query(`DROP DATABASE IF EXISTS "${drillDatabaseName}"`);
-      } finally {
-        dropClient.release();
-      }
-    }
 
-    await maintenancePool.end();
-    await pruneBackups(backupDir, retentionDays);
+    process.stdout.write(
+      `Restore drill completed successfully. Backup: ${backupPath}\n`
+    );
+  } finally {
+    try {
+      if (drillDatabaseCreated && !keepDrillDatabase) {
+        const dropClient = await maintenancePool.connect();
+
+        try {
+          await dropClient.query(
+            `SELECT pg_terminate_backend(pid)
+             FROM pg_stat_activity
+             WHERE datname = $1
+               AND pid <> pg_backend_pid()`,
+            [drillDatabaseName]
+          );
+
+          await dropClient.query(
+            `DROP DATABASE IF EXISTS ${quoteGeneratedIdentifier(drillDatabaseName)}`
+          );
+        } finally {
+          dropClient.release();
+        }
+      }
+    } finally {
+      await maintenancePool.end();
+      await pruneBackups(backupDir, retentionDays);
+    }
   }
 }
 
@@ -204,5 +317,6 @@ run().catch((error) => {
     event: 'restore_drill.failed',
     error: error.message
   });
-  process.exit(1);
+
+  process.exitCode = 1;
 });
