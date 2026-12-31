@@ -1,15 +1,13 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { successEmbed } from '../../utils/embeds.js';
-import { getEconomyData, setEconomyData, formatCurrency } from '../../utils/economy.js';
+import { formatCurrency } from '../../utils/economy.js';
+import { changeBalanceWithMetadata } from '../../services/economyTransactionService.js';
 import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
 const MINE_COOLDOWN = 60 * 60 * 1000;
 const BASE_MIN_REWARD = 400;
 const BASE_MAX_REWARD = 1200;
-const PICKAXE_MULTIPLIER = 1.2;
-const DIAMOND_PICKAXE_MULTIPLIER = 2.0;
-
 const MINE_LOCATIONS = [
     'abandoned crystal vein',
     'deep cavern grotto',
@@ -27,54 +25,67 @@ export default {
         const deferred = await InteractionHelper.safeDefer(interaction);
         if (!deferred) return;
 
-        const userId = interaction.user.id;
-        const guildId = interaction.guildId;
         const now = Date.now();
-
-        const userData = await getEconomyData(client, guildId, userId);
-        userData.inventory = userData.inventory || {};
-
-        const lastMine = userData.lastMine || 0;
-        const hasDiamondPickaxe = (userData.inventory.diamond_pickaxe || 0) > 0;
-        const hasPickaxe = (userData.inventory.pickaxe || 0) > 0;
-
-        if (now < lastMine + MINE_COOLDOWN) {
-            const remaining = lastMine + MINE_COOLDOWN - now;
-            const hours = Math.floor(remaining / (1000 * 60 * 60));
-            const minutes = Math.floor((remaining % (1000 * 60 * 60)) / (1000 * 60));
-
-            throw createError(
-                'Mining cooldown active',
-                ErrorTypes.RATE_LIMIT,
-                `Your pickaxe is cooling down. Wait **${hours}h ${minutes}m** before mining again.`,
-                { remaining, cooldownType: 'mine' }
-            );
-        }
-
         const baseEarned = Math.floor(Math.random() * (BASE_MAX_REWARD - BASE_MIN_REWARD + 1)) + BASE_MIN_REWARD;
-        let finalEarned = baseEarned;
-        let multiplierMessage = '';
-
-        if (hasDiamondPickaxe) {
-            finalEarned = Math.round(baseEarned * DIAMOND_PICKAXE_MULTIPLIER);
-            multiplierMessage = '\n💎 **Aether Pickaxe Bonus: +100%**';
-        } else if (hasPickaxe) {
-            finalEarned = Math.round(baseEarned * PICKAXE_MULTIPLIER);
-            multiplierMessage = '\n⛏️ **Crystal Pickaxe Bonus: +20%**';
-        }
-
         const location = MINE_LOCATIONS[Math.floor(Math.random() * MINE_LOCATIONS.length)];
+        const transaction = await changeBalanceWithMetadata(client, {
+            guildId: interaction.guildId,
+            userId: interaction.user.id,
+            amount: null,
+            balanceType: 'pouch',
+            direction: 'add',
+            transactionType: 'mine_reward',
+            description: `Mining reward at ${location}`,
+            idempotencyKey: `mine:${interaction.id}`,
+            metadataUpdater: (current) => {
+                const lastMine = Number(current.lastMine) || 0;
+                const remaining = lastMine + MINE_COOLDOWN - now;
+                if (remaining > 0) {
+                    const minutes = Math.ceil(remaining / 60000);
+                    throw createError(
+                        'Mining cooldown active',
+                        ErrorTypes.RATE_LIMIT,
+                        `Your pickaxe is cooling down. Wait **${minutes}m** before mining again.`,
+                        { remaining, cooldownType: 'mine' }
+                    );
+                }
+                const inventory = { ...(current.inventory || {}) };
+                const hasDiamondPickaxe = (Number(inventory.diamond_pickaxe) || 0) > 0;
+                const hasPickaxe = (Number(inventory.pickaxe) || 0) > 0;
+                const earned = hasDiamondPickaxe
+                    ? Math.round(baseEarned * 2)
+                    : hasPickaxe
+                        ? Math.round(baseEarned * 1.2)
+                        : baseEarned;
+                const receipt = {
+                    earned,
+                    location,
+                    multiplier: hasDiamondPickaxe ? 2 : hasPickaxe ? 1.2 : 1,
+                    completedAt: now,
+                };
+                return {
+                    amount: earned,
+                    direction: 'add',
+                    balanceType: 'pouch',
+                    metadata: { ...current, inventory, lastMine: now, lastMineReceipt: receipt },
+                    result: receipt,
+                };
+            },
+        });
 
-        userData.wallet = (userData.wallet || 0) + finalEarned;
-        userData.lastMine = now;
-        await setEconomyData(client, guildId, userId, userData);
-
+        const result = transaction.result || {};
+        const earned = Number(result.earned) || 0;
+        const multiplierMessage = result.multiplier === 2
+            ? '\n💎 **Aether Pickaxe Bonus: +100%**'
+            : result.multiplier === 1.2
+                ? '\n⛏️ **Crystal Pickaxe Bonus: +20%**'
+                : '';
         const embed = successEmbed(
-            '⛏️ Mining Run Complete!',
-            `You worked an **${location}** and extracted **${formatCurrency(finalEarned)}** worth of Crystals!${multiplierMessage}`
+            transaction.duplicate ? '⛏️ Mining Reward Already Recorded' : '⛏️ Mining Run Complete!',
+            `You worked an **${result.location || location}** and extracted **${formatCurrency(earned)}** in Crystals!${multiplierMessage}`
         ).addFields({
             name: 'New Pouch Balance',
-            value: formatCurrency(userData.wallet),
+            value: formatCurrency(transaction.balances?.pouchBalance ?? 0),
             inline: true,
         }).setFooter({ text: 'Next mining trip available in 1 hour.' });
 
