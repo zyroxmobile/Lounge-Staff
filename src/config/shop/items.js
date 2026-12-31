@@ -49,18 +49,6 @@ export const shopItems = [
         }
     },
     {
-        id: 'personal_safe',
-        name: 'Reinforced Crystal Safe',
-        price: 30000,
-        description: 'Protects your wallet/pouch Crystals from robbery attempts.',
-        type: 'tool',
-        durability: null,
-        effect: {
-            type: 'robbery_protection',
-            protection: true
-        }
-    },
-    {
         id: 'laptop',
         name: 'Ops Terminal Laptop',
         price: 15000,
@@ -100,38 +88,12 @@ export const shopItems = [
         id: 'fishing_rod',
         name: 'Tidecaster Rod',
         price: 5000,
-        description: 'Equip for `/fish` sessions to reel in extra Crystals and catches.',
+        description: 'A fishing tool for collecting aquatic items in your inventory.',
         type: 'tool',
         durability: 100,
         effect: {
             type: 'fishing_yield',
             multiplier: 1.0
-        }
-    },
-    {
-        id: 'lucky_clover',
-        name: 'Lucky Clover',
-        price: 10000,
-        description: 'Boosts casino/gamble payout multiplier on your next wager (1 use).',
-        type: 'consumable',
-        maxQuantity: 10,
-        effect: {
-            type: 'gamble_boost',
-            multiplier: 1.5,
-            uses: 1
-        }
-    },
-    {
-        id: 'lucky_charm',
-        name: 'Casino Lucky Charm',
-        price: 10000,
-        description: 'Adds a 1.3x luck boost across 3 casino/gamble rounds.',
-        type: 'consumable',
-        maxQuantity: 10,
-        effect: {
-            type: 'gamble_boost',
-            multiplier: 1.3,
-            uses: 3
         }
     },
     {
