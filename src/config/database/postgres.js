@@ -14,6 +14,7 @@ const configuredTables = {
     user_levels: 'user_levels',
     leveling_activity_stats: 'leveling_activity_stats',
     economy: 'economy',
+    economy_accounts: 'economy_accounts',
     invite_tracking: 'invite_tracking',
     application_roles: 'application_roles',
     verification_audit: 'verification_audit',
@@ -34,6 +35,7 @@ const allowedTableIdentifiers = new Set([
     'user_levels',
     'leveling_activity_stats',
     'economy',
+    'economy_accounts',
     'invite_tracking',
     'application_roles',
     'verification_audit',
@@ -44,7 +46,11 @@ const allowedTableIdentifiers = new Set([
 const validatedTables = Object.fromEntries(
     Object.entries(configuredTables).map(([key, value]) => [
         key,
-        assertAllowlistedIdentifier(value, allowedTableIdentifiers, `PostgreSQL table identifier (${key})`),
+        assertAllowlistedIdentifier(
+            value,
+            allowedTableIdentifiers,
+            `PostgreSQL table identifier (${key})`
+        ),
     ])
 );
 
@@ -52,14 +58,17 @@ const DEFAULT_POSTGRES_URL = 'postgresql://localhost:5432/titanbot';
 
 export function resolveSslConfig() {
     const sslEnv = process.env.POSTGRES_SSL?.toLowerCase();
+
     if (sslEnv === 'false' || sslEnv === '0') {
         return false;
     }
+
     if (sslEnv === 'true' || sslEnv === '1') {
         return { rejectUnauthorized: false };
     }
 
     const url = process.env.POSTGRES_URL || process.env.DATABASE_URL || '';
+
     if (/sslmode=(require|verify-ca|verify-full|prefer)/i.test(url)) {
         return { rejectUnauthorized: false };
     }
@@ -78,6 +87,7 @@ export function resolveSslConfig() {
 export function resolvePostgresPoolConfig() {
     const ssl = resolveSslConfig();
     const url = (process.env.POSTGRES_URL || process.env.DATABASE_URL || '').trim();
+
     const sharedOptions = {
         max: parseInt(process.env.POSTGRES_MAX_CONNECTIONS) || 20,
         min: parseInt(process.env.POSTGRES_MIN_CONNECTIONS) || 2,
@@ -91,7 +101,10 @@ export function resolvePostgresPoolConfig() {
     };
 
     if (url && url !== DEFAULT_POSTGRES_URL) {
-        return { connectionString: url, ...sharedOptions };
+        return {
+            connectionString: url,
+            ...sharedOptions,
+        };
     }
 
     return {
@@ -108,7 +121,6 @@ export const pgConfig = {
     url: process.env.POSTGRES_URL || process.env.DATABASE_URL || DEFAULT_POSTGRES_URL,
 
     options: {
-
         host: process.env.POSTGRES_HOST || 'localhost',
         port: parseInt(process.env.POSTGRES_PORT) || 5432,
         database: process.env.POSTGRES_DB || 'titanbot',
@@ -135,64 +147,42 @@ export const pgConfig = {
 
     defaultTTL: {
         userSession: 86400,
-
         temp: 3600,
-
         cache: 1800,
-
         guildConfig: null,
-
         economy: null,
-
         leveling: null,
-
         giveaway: null,
-
         ticket: 604800,
-
         afk: 86400,
-
         welcome: null,
-
         birthday: null,
     },
 
     features: {
         pooling: true,
         ssl: process.env.NODE_ENV === 'production',
-
         metrics: true,
-
         debug: process.env.NODE_ENV === 'development',
-
         autoCreateTables: true,
-
         autoMigrate: process.env.AUTO_MIGRATE !== 'false',
     },
 
     healthCheck: {
         enabled: true,
-
         interval: 30000,
-
         maxFailures: 3,
-
         query: 'SELECT 1',
     },
 
     migration: {
         enabled: true,
-
         table: 'schema_migrations',
-
         directory: 'database/migrations',
-
         rollbackOnFailure: false,
-
         expectedVersion: EXPECTED_SCHEMA_VERSION,
-
         expectedLabel: EXPECTED_SCHEMA_LABEL,
-    }
+    },
 };
 
 export default pgConfig;
