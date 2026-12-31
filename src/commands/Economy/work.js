@@ -36,6 +36,7 @@ export default {
             {
                 shiftType: shiftChoice,
                 cooldownMs: WORK_COOLDOWN,
+                idempotencyKey: `work:${interaction.id}`,
             }
         );
 
@@ -58,7 +59,7 @@ export default {
         )
             .addFields(
                 {
-                    name: 'Wallet Balance',
+                    name: 'Pouch Balance',
                     value: formatCurrency(result.newWallet),
                     inline: true,
                 },
