@@ -1,152 +1,187 @@
 import { SlashCommandBuilder, MessageFlags } from 'discord.js';
 import { successEmbed } from '../../utils/embeds.js';
 import { shopItems, validatePurchase } from '../../config/shop/items.js';
-import { getEconomyData, setEconomyData, formatCurrency } from '../../utils/economy.js';
+import { formatCurrency } from '../../utils/economy.js';
 import { getGuildConfig } from '../../services/config/guildConfig.js';
+import { changeBalance, changeBalanceWithMetadata } from '../../services/economyTransactionService.js';
 import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
-const SHOP_ITEMS = shopItems;
+function validateQuantity(item, quantity, metadata) {
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > 10) {
+        throw createError('Invalid purchase quantity', ErrorTypes.VALIDATION, 'Choose a quantity from 1 to 10.');
+    }
+    if (item.type === 'role' || item.type === 'upgrade' || (item.type === 'tool' && item.id !== 'bank_note')) {
+        if (quantity !== 1) {
+            throw createError('Invalid item quantity', ErrorTypes.VALIDATION, `You can only purchase one **${item.name}** at a time.`);
+        }
+    }
+    if (item.type === 'consumable' && item.maxQuantity) {
+        const current = Number(metadata.inventory?.[item.id]) || 0;
+        if (current + quantity > item.maxQuantity) {
+            throw createError('Inventory limit reached', ErrorTypes.VALIDATION, `You can hold at most ${item.maxQuantity} **${item.name}**.`);
+        }
+    }
+    if (item.type === 'tool' && item.id !== 'bank_note') {
+        const current = Number(metadata.inventory?.[item.id]) || 0;
+        if (current > 0) {
+            throw createError('Item already owned', ErrorTypes.VALIDATION, `You already own **${item.name}**.`);
+        }
+    }
+}
 
 export default {
     data: new SlashCommandBuilder()
         .setName('buy')
         .setDescription('Buy an item or perk from the Crystal shop')
         .addStringOption(option =>
-            option
-                .setName('item_id')
-                .setDescription('ID of the item to buy')
-                .setRequired(true)
+            option.setName('item_id').setDescription('ID of the item to buy').setRequired(true)
         )
         .addIntegerOption(option =>
-            option
-                .setName('quantity')
-                .setDescription('Quantity to buy (default: 1)')
-                .setRequired(false)
-                .setMinValue(1)
-                .setMaxValue(10)
+            option.setName('quantity').setDescription('Quantity to buy (default: 1)').setRequired(false).setMinValue(1).setMaxValue(10)
         ),
 
     execute: withErrorHandling(async (interaction, config, client) => {
         const deferred = await InteractionHelper.safeDefer(interaction);
         if (!deferred) return;
 
-        const userId = interaction.user.id;
         const guildId = interaction.guildId;
-        const itemId = interaction.options.getString('item_id').toLowerCase();
+        const userId = interaction.user.id;
+        const itemId = interaction.options.getString('item_id').trim().toLowerCase();
         const quantity = interaction.options.getInteger('quantity') || 1;
+        const item = shopItems.find(entry => entry.id === itemId);
 
-        const item = SHOP_ITEMS.find(i => i.id === itemId);
         if (!item) {
-            throw createError(
-                `Item ${itemId} not found`,
-                ErrorTypes.VALIDATION,
-                `The item ID \`${itemId}\` does not exist in the shop.`,
-                { itemId }
-            );
+            throw createError('Shop item not found', ErrorTypes.VALIDATION, `The item ID \`${itemId}\` does not exist in the shop.`, { itemId });
         }
 
         const totalCost = item.price * quantity;
-        const guildConfig = await getGuildConfig(client, guildId);
-        const PREMIUM_ROLE_ID = guildConfig?.premiumRoleId;
-        const userData = await getEconomyData(client, guildId, userId);
-
-        const check = validatePurchase(itemId, userData);
-        if (!check.valid) {
-            throw createError(
-                'Purchase validation failed',
-                ErrorTypes.VALIDATION,
-                check.reason,
-                { itemId, quantity }
-            );
+        if (!Number.isSafeInteger(totalCost) || totalCost <= 0) {
+            throw createError('Invalid purchase total', ErrorTypes.VALIDATION, 'The purchase total is invalid.');
         }
 
-        if ((userData.wallet || 0) < totalCost) {
-            throw createError(
-                'Insufficient funds',
-                ErrorTypes.VALIDATION,
-                `You need **${formatCurrency(totalCost)}** to purchase ${quantity}x **${item.name}**, but you only have **${formatCurrency(userData.wallet || 0)}** in your pouch.`,
-                { required: totalCost, current: userData.wallet || 0, itemId, quantity }
-            );
+        let premiumRoleId = null;
+        let premiumRole = null;
+        if (item.type === 'role' && quantity !== 1) {
+            throw createError('Invalid role quantity', ErrorTypes.VALIDATION, `You can only purchase one **${item.name}** role.`);
         }
 
         if (item.type === 'role' && itemId === 'premium_role') {
-            if (!PREMIUM_ROLE_ID) {
-                throw createError(
-                    'Premium role not configured',
-                    ErrorTypes.CONFIGURATION,
-                    'The **Premium Shop Role** has not been configured by a server administrator yet.',
-                    { itemId }
-                );
+            const guildConfig = await getGuildConfig(client, guildId);
+            premiumRoleId = guildConfig?.premiumRoleId || null;
+            if (!premiumRoleId) {
+                throw createError('Premium role not configured', ErrorTypes.CONFIGURATION, 'The **Premium Shop Role** has not been configured by a server administrator yet.');
             }
-            if (interaction.member?.roles?.cache?.has(PREMIUM_ROLE_ID)) {
-                throw createError(
-                    'Role already owned',
-                    ErrorTypes.VALIDATION,
-                    `You already have the **${item.name}** role.`,
-                    { itemId, roleId: PREMIUM_ROLE_ID }
-                );
+            premiumRole = interaction.guild.roles.cache.get(premiumRoleId);
+            if (!premiumRole) {
+                throw createError('Premium role not found', ErrorTypes.CONFIGURATION, 'The configured premium role no longer exists in this guild.');
             }
-            if (quantity > 1) {
-                throw createError(
-                    'Invalid quantity for role',
-                    ErrorTypes.VALIDATION,
-                    `You can only purchase the **${item.name}** role once.`,
-                    { itemId, quantity }
-                );
+            if (interaction.member?.roles?.cache?.has(premiumRoleId)) {
+                throw createError('Role already owned', ErrorTypes.VALIDATION, `You already have the **${item.name}** role.`);
             }
         }
 
-        userData.wallet = (userData.wallet || 0) - totalCost;
-        userData.inventory = userData.inventory || {};
-        userData.upgrades = userData.upgrades || {};
+        let transaction;
+        if (item.type === 'role') {
+            transaction = await changeBalance(client, {
+                guildId,
+                userId,
+                amount: totalCost,
+                balanceType: 'pouch',
+                direction: 'remove',
+                transactionType: 'shop_purchase',
+                description: `Shop purchase: ${item.id} x${quantity}`,
+                idempotencyKey: `buy:${interaction.id}`,
+            });
+        } else {
+            transaction = await changeBalanceWithMetadata(client, {
+                guildId,
+                userId,
+                amount: totalCost,
+                balanceType: 'pouch',
+                direction: 'remove',
+                transactionType: 'shop_purchase',
+                description: `Shop purchase: ${item.id} x${quantity}`,
+                idempotencyKey: `buy:${interaction.id}`,
+                metadataUpdater: (current) => {
+                    const check = validatePurchase(itemId, current);
+                    if (!check.valid) {
+                        throw createError('Purchase validation failed', ErrorTypes.VALIDATION, check.reason, { itemId, quantity });
+                    }
+                    validateQuantity(item, quantity, current);
+                    const metadata = {
+                        ...current,
+                        inventory: { ...(current.inventory || {}) },
+                        upgrades: { ...(current.upgrades || {}) },
+                    };
+                    if (item.type === 'upgrade') {
+                        metadata.upgrades[itemId] = true;
+                    } else if (item.type === 'consumable' || item.type === 'tool') {
+                        metadata.inventory[itemId] = (Number(metadata.inventory[itemId]) || 0) + quantity;
+                    }
+                    const receipt = { itemId, quantity, totalCost, purchasedAt: Date.now() };
+                    metadata.lastPurchaseReceipt = receipt;
+                    return {
+                        amount: totalCost,
+                        direction: 'remove',
+                        balanceType: 'pouch',
+                        metadata,
+                        result: receipt,
+                    };
+                },
+            });
+        }
 
-        let successDescription = `You purchased ${quantity}x **${item.name}** for **${formatCurrency(totalCost)}**!`;
-
-        if (item.type === 'role' && itemId === 'premium_role') {
-            const member = interaction.member;
-            const role = interaction.guild.roles.cache.get(PREMIUM_ROLE_ID);
-
-            if (!role) {
-                userData.wallet += totalCost;
-                await setEconomyData(client, guildId, userId, userData);
-                throw createError(
-                    'Role not found',
-                    ErrorTypes.CONFIGURATION,
-                    'The configured premium role no longer exists in this guild.',
-                    { roleId: PREMIUM_ROLE_ID }
-                );
-            }
-
+        let roleNote = '';
+        if (item.type === 'role') {
             try {
-                await member.roles.add(role, `Purchased role: ${item.name}`);
-                successDescription += `\n\n👑 **The role ${role.toString()} has been granted to you!**`;
+                await interaction.member.roles.add(premiumRole, `Purchased shop role: ${item.name}`);
+                roleNote = `\n\n👑 **The role ${premiumRole.toString()} has been granted to you!**`;
             } catch (roleError) {
-                userData.wallet += totalCost;
-                await setEconomyData(client, guildId, userId, userData);
-                throw createError(
-                    'Role assignment failed',
-                    ErrorTypes.DISCORD_API,
-                    'Successfully deducted Crystals, but failed to grant the role. Your Crystals have been refunded.',
-                    { roleId: PREMIUM_ROLE_ID, originalError: roleError.message }
-                );
+                let refunded = false;
+                try {
+                    await changeBalance(client, {
+                        guildId,
+                        userId,
+                        amount: totalCost,
+                        balanceType: 'pouch',
+                        direction: 'add',
+                        transactionType: 'purchase_refund',
+                        description: `Refund for failed role grant: ${item.id}`,
+                        idempotencyKey: `buy-refund:${interaction.id}`,
+                    });
+                    refunded = true;
+                } catch (refundError) {
+                    throw createError(
+                        'Role grant and refund both failed',
+                        ErrorTypes.DATABASE,
+                        'Discord could not grant the role, and the automatic refund also failed. Please contact a server administrator with this interaction ID.',
+                        { interactionId: interaction.id, roleError: roleError.message, refundError: refundError.message }
+                    );
+                }
+                if (refunded) {
+                    throw createError(
+                        'Role assignment failed',
+                        ErrorTypes.DISCORD_API,
+                        'Discord could not grant the role. Your Crystals have been refunded.',
+                        { roleId: premiumRoleId, interactionId: interaction.id }
+                    );
+                }
             }
-        } else if (item.type === 'upgrade') {
-            userData.upgrades[itemId] = (userData.upgrades[itemId] || 0) + 1;
-            successDescription += `\n\n✨ **Your upgrade is now active!**`;
-        } else if (item.type === 'consumable' || item.type === 'tool') {
-            userData.inventory[itemId] = (userData.inventory[itemId] || 0) + quantity;
-            successDescription += `\n\n🎒 **Added ${quantity}x ${item.name} to your inventory!**`;
         }
 
-        await setEconomyData(client, guildId, userId, userData);
+        const pouchBalance = transaction.balances?.pouchBalance;
+        const successDescription = `You purchased ${quantity}x **${item.name}** for **${formatCurrency(totalCost)}**!` +
+            (item.type === 'upgrade' ? '\n\n✨ **Your upgrade is now active!**' : '') +
+            (item.type === 'consumable' || item.type === 'tool' ? `\n\n🎒 **Added ${quantity}x ${item.name} to your inventory!**` : '') +
+            roleNote;
 
         const embed = successEmbed(
-            '💎 Purchase Successful',
-            successDescription
+            transaction.duplicate ? '💎 Purchase Already Processed' : '💎 Purchase Successful',
+            `${transaction.duplicate ? 'This interaction was already processed. ' : ''}${successDescription}`
         ).addFields({
             name: 'New Pouch Balance',
-            value: formatCurrency(userData.wallet),
+            value: formatCurrency(pouchBalance),
             inline: true,
         });
 
