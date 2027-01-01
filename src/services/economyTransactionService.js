@@ -8,6 +8,11 @@ import {
     readEconomyMetadataForUpdate,
     saveEconomyMetadataInTransaction,
 } from './economyMetadataService.js';
+import {
+    getInventory,
+    getInventoryForUpdate,
+    applyInventoryChangesInTransaction,
+} from './economyInventoryService.js';
 
 const ACCOUNT_TABLE = pgConfig.tables.economy_accounts;
 const TRANSACTION_TABLE = pgConfig.tables.economy_transactions;
@@ -93,6 +98,61 @@ function normalizeBalance(row) {
     return { pouchBalance, bankBalance };
 }
 
+/**
+ * Backward-compatible adapter for older callers that still return
+ * metadata.inventory. The inventory JSON is converted into normalized
+ * quantity deltas and removed before metadata is saved.
+ */
+function extractInventoryChanges(metadata, currentInventory, explicitChanges = []) {
+    const changes = Array.isArray(explicitChanges) ? [...explicitChanges] : [];
+
+    if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, 'inventory')) {
+        return changes;
+    }
+
+    const desiredInventory = metadata.inventory;
+
+    if (
+        !desiredInventory ||
+        typeof desiredInventory !== 'object' ||
+        Array.isArray(desiredInventory)
+    ) {
+        throw createError(
+            'Invalid inventory metadata',
+            ErrorTypes.VALIDATION,
+            'The inventory update could not be validated.'
+        );
+    }
+
+    const itemIds = new Set([
+        ...Object.keys(currentInventory || {}),
+        ...Object.keys(desiredInventory),
+    ]);
+
+    for (const itemId of itemIds) {
+        const current = Number(currentInventory?.[itemId]) || 0;
+        const desiredRaw = desiredInventory[itemId] ?? 0;
+        const desired = Number(desiredRaw);
+
+        if (!Number.isSafeInteger(desired) || desired < 0) {
+            throw createError(
+                'Invalid inventory quantity',
+                ErrorTypes.VALIDATION,
+                'Inventory quantities must be non-negative whole numbers.',
+                { itemId, desired: desiredRaw }
+            );
+        }
+
+        const delta = desired - current;
+        if (delta !== 0) {
+            changes.push({ itemId, quantityDelta: delta });
+        }
+    }
+
+    delete metadata.inventory;
+    return changes;
+}
+
 function getDuplicateMetadataReceipt(metadata, transaction) {
     if (!metadata || !transaction) return null;
     const receiptKeyByType = {
@@ -101,6 +161,7 @@ function getDuplicateMetadataReceipt(metadata, transaction) {
         mine_reward: 'lastMineReceipt',
         scavenge_reward: 'lastScavengeReceipt',
         shop_purchase: 'lastPurchaseReceipt',
+        beg_reward: 'lastBegReceipt',
     };
     const key = receiptKeyByType[transaction.transaction_type];
     return key && metadata[key] && typeof metadata[key] === 'object'
@@ -242,6 +303,9 @@ export async function changeBalanceWithMetadata(
     const key = validateIdempotencyKey(idempotencyKey);
     const pool = getPool(client);
     await ensureEconomyAccount(client, ids.guildId, ids.userId);
+    if (metadataUpdater) {
+        await getInventory(client, ids.guildId, ids.userId);
+    }
     const dbClient = await pool.connect();
 
     try {
@@ -249,10 +313,12 @@ export async function changeBalanceWithMetadata(
         const lockedRow = await lockAccount(dbClient, ids.guildId, ids.userId);
         const balancesBefore = normalizeBalance(lockedRow);
         let metadata = null;
+        let currentInventory = {};
 
         if (metadataUpdater) {
             await ensureEconomyMetadataRow(dbClient, ids.guildId, ids.userId);
             metadata = await readEconomyMetadataForUpdate(dbClient, ids.guildId, ids.userId);
+            currentInventory = await getInventoryForUpdate(dbClient, ids.guildId, ids.userId);
         }
 
         const existing = await getExistingTransaction(dbClient, ids.guildId, key);
@@ -276,14 +342,26 @@ export async function changeBalanceWithMetadata(
         };
 
         if (metadataUpdater) {
+            const metadataForUpdater = {
+                ...(metadata ? { ...metadata } : {}),
+                inventory: { ...currentInventory },
+            };
             const updatedProposal = await metadataUpdater(
-                metadata ? { ...metadata } : {},
-                balancesBefore
+                metadataForUpdater,
+                balancesBefore,
+                currentInventory
             );
             if (!updatedProposal || typeof updatedProposal !== 'object') {
                 throw new TypeError('metadataUpdater must return a transaction proposal.');
             }
             proposal = { ...proposal, ...updatedProposal };
+            if (proposal.metadata && typeof proposal.metadata === 'object') {
+                proposal.inventoryChanges = extractInventoryChanges(
+                    proposal.metadata,
+                    currentInventory,
+                    proposal.inventoryChanges
+                );
+            }
         }
 
         const finalAmount = proposal.amount ?? 0;
@@ -309,6 +387,9 @@ export async function changeBalanceWithMetadata(
 
         let balances = balancesBefore;
         let transactionId = null;
+        const inventoryChanges = Array.isArray(proposal.inventoryChanges)
+            ? proposal.inventoryChanges
+            : [];
 
         if (finalAmount > 0) {
             if (maxBalance !== null && finalDirection === 'add') {
@@ -354,6 +435,52 @@ export async function changeBalanceWithMetadata(
                 finalBalanceType,
                 finalAmount,
                 finalDirection
+            );
+        } else if (inventoryChanges.length > 0) {
+            const itemMovementAmount = inventoryChanges.reduce(
+                (sum, change) => sum + Math.abs(Number(change.quantityDelta) || 0),
+                0
+            );
+
+            if (!Number.isSafeInteger(itemMovementAmount) || itemMovementAmount <= 0) {
+                throw createError(
+                    'Invalid inventory movement',
+                    ErrorTypes.VALIDATION,
+                    'The inventory movement could not be recorded.'
+                );
+            }
+
+            const ledgerEntry = await insertLedgerEntry(dbClient, {
+                guildId: ids.guildId,
+                userId: ids.userId,
+                transactionType,
+                amount: itemMovementAmount,
+                balanceType: 'item',
+                description,
+                idempotencyKey: key,
+            });
+
+            if (!ledgerEntry) {
+                const duplicate = await getExistingTransaction(dbClient, ids.guildId, key);
+                await dbClient.query('COMMIT');
+                return {
+                    duplicate: true,
+                    transaction: duplicate,
+                    balances: balancesBefore,
+                    metadata,
+                    result: getDuplicateMetadataReceipt(metadata, duplicate),
+                };
+            }
+
+            transactionId = ledgerEntry.id;
+        }
+
+        if (inventoryChanges.length > 0) {
+            currentInventory = await applyInventoryChangesInTransaction(
+                dbClient,
+                ids.guildId,
+                ids.userId,
+                inventoryChanges
             );
         }
 
