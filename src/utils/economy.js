@@ -11,6 +11,7 @@ import {
     mutateEconomyMetadata,
 } from '../services/economyMetadataService.js';
 import { changeBalance } from '../services/economyTransactionService.js';
+import { getInventory } from '../services/economyInventoryService.js';
 
 const ECONOMY_CONFIG = BotConfig.economy || {};
 const CURRENCY_CONFIG = ECONOMY_CONFIG.currency || {};
@@ -120,7 +121,10 @@ export function formatCurrency(amount) {
  */
 export async function getEconomyData(client, guildId, userId) {
     const account = await getOrCreateEconomyAccount(client, guildId, userId);
-    const storedMetadata = await getEconomyMetadata(client, guildId, userId);
+    const [storedMetadata, inventory] = await Promise.all([
+        getEconomyMetadata(client, guildId, userId),
+        getInventory(client, guildId, userId),
+    ]);
     const defaults = {
         ...DEFAULT_ECONOMY_DATA,
         wallet: Number(ECONOMY_CONFIG.startingBalance) || 0,
@@ -144,6 +148,7 @@ export async function getEconomyData(client, guildId, userId) {
         ...normalized,
         wallet: account.pouchBalance,
         bank: account.bankBalance,
+        inventory,
         pouchBalance: account.pouchBalance,
         bankBalance: account.bankBalance,
     };
