@@ -9,6 +9,11 @@ import {
     saveEconomyMetadataInTransaction,
     getEconomyMetadata,
 } from './economyMetadataService.js';
+import {
+    getInventory,
+    getInventoryForUpdate,
+    applyInventoryChangesInTransaction,
+} from './economyInventoryService.js';
 
 const ACCOUNT_TABLE = pgConfig.tables.economy_accounts;
 const LEDGER_TABLE = pgConfig.tables.economy_transactions;
@@ -89,6 +94,54 @@ function receiptMap(metadata) {
         : {};
 }
 
+function extractLegacyInventoryChanges(metadata, currentInventory) {
+    const changes = [];
+
+    if (!Object.prototype.hasOwnProperty.call(metadata, 'inventory')) {
+        return changes;
+    }
+
+    const desiredInventory = metadata.inventory;
+
+    if (
+        !desiredInventory ||
+        typeof desiredInventory !== 'object' ||
+        Array.isArray(desiredInventory)
+    ) {
+        throw createError(
+            'Invalid inventory metadata',
+            ErrorTypes.VALIDATION,
+            'The inventory update could not be validated.'
+        );
+    }
+
+    const itemIds = new Set([
+        ...Object.keys(currentInventory || {}),
+        ...Object.keys(desiredInventory),
+    ]);
+
+    for (const itemId of itemIds) {
+        const current = Number(currentInventory?.[itemId]) || 0;
+        const raw = desiredInventory[itemId] ?? 0;
+        const desired = Number(raw);
+
+        if (!Number.isSafeInteger(desired) || desired < 0) {
+            throw createError(
+                'Invalid inventory quantity',
+                ErrorTypes.VALIDATION,
+                'Inventory quantities must be non-negative whole numbers.',
+                { itemId, quantity: raw }
+            );
+        }
+
+        const delta = desired - current;
+        if (delta !== 0) changes.push({ itemId, quantityDelta: delta });
+    }
+
+    delete metadata.inventory;
+    return changes;
+}
+
 /**
  * Atomically records an item/activity outcome, its inventory changes,
  * an optional pouch reward, and an idempotency ledger record.
@@ -104,6 +157,7 @@ export async function applyEconomyOutcome(client, options) {
         transactionType,
         description = null,
         currencyAmount = 0,
+        itemRewards = [],
         metadataUpdater,
     } = options || {};
 
@@ -118,10 +172,18 @@ export async function applyEconomyOutcome(client, options) {
     if (typeof metadataUpdater !== 'function') {
         throw new TypeError('metadataUpdater must be a function.');
     }
+    if (!Array.isArray(itemRewards) || itemRewards.length > 25) {
+        throw createError(
+            'Invalid activity item rewards',
+            ErrorTypes.VALIDATION,
+            'The activity item reward list is invalid.'
+        );
+    }
 
     const pool = getPool(client);
 
     await ensureEconomyAccount(client, ids.guildId, ids.userId);
+    await getInventory(client, ids.guildId, ids.userId);
 
     const dbClient = await pool.connect();
 
@@ -151,6 +213,11 @@ export async function applyEconomyOutcome(client, options) {
         );
 
         const currentMetadata = await readEconomyMetadataForUpdate(
+            dbClient,
+            ids.guildId,
+            ids.userId
+        );
+        const currentInventory = await getInventoryForUpdate(
             dbClient,
             ids.guildId,
             ids.userId
@@ -198,6 +265,7 @@ export async function applyEconomyOutcome(client, options) {
 
         const proposal = await metadataUpdater({
             ...currentMetadata,
+            inventory: { ...currentInventory },
         });
 
         if (
@@ -284,6 +352,26 @@ export async function applyEconomyOutcome(client, options) {
             pouchBalance = Number(balanceUpdate.rows[0].pouch_balance);
         }
 
+        const inventoryChanges = [
+            ...extractLegacyInventoryChanges(
+                proposal.metadata,
+                currentInventory
+            ),
+            ...itemRewards.map((reward) => ({
+                itemId: reward.itemId,
+                quantityDelta: reward.quantity,
+            })),
+        ];
+
+        if (inventoryChanges.length > 0) {
+            await applyInventoryChangesInTransaction(
+                dbClient,
+                ids.guildId,
+                ids.userId,
+                inventoryChanges
+            );
+        }
+
         const receipts = receiptMap(currentMetadata);
         receipts[idempotencyKey] = proposal.result ?? {};
 
@@ -321,13 +409,13 @@ export async function applyEconomyOutcome(client, options) {
 }
 
 export async function getMemberInventory(client, guildId, userId) {
-    const metadata = await getEconomyMetadata(client, guildId, userId);
+    const [metadata, inventory] = await Promise.all([
+        getEconomyMetadata(client, guildId, userId),
+        getInventory(client, guildId, userId),
+    ]);
 
     return {
-        inventory:
-            metadata.inventory && typeof metadata.inventory === 'object'
-                ? metadata.inventory
-                : {},
+        inventory,
         upgrades:
             metadata.upgrades && typeof metadata.upgrades === 'object'
                 ? metadata.upgrades
