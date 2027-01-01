@@ -1,5 +1,6 @@
 import { pgConfig } from '../config/database/postgres.js';
 import { ensureEconomyAccount } from './economyAccountService.js';
+import { getInventory } from './economyInventoryService.js';
 import { createError, ErrorTypes } from '../utils/errorHandler.js';
 
 const ECONOMY_TABLE = pgConfig.tables.economy;
@@ -29,6 +30,8 @@ function stripBalanceFields(value) {
     delete metadata.bank;
     delete metadata.pouchBalance;
     delete metadata.bankBalance;
+    // Item quantities now live in economy_inventory, not metadata JSONB.
+    delete metadata.inventory;
     return metadata;
 }
 
@@ -41,7 +44,7 @@ function normalizeMetadataRow(row) {
         shiftsCompleted: Number(data.shiftsCompleted ?? row.shifts_completed ?? 0),
         shiftDays: Number(data.shiftDays ?? row.shift_days ?? 0),
         dailyStreak: Number(data.dailyStreak ?? row.daily_streak ?? 0),
-        inventory: toPlainObject(data.inventory),
+        inventory: {},
         upgrades: toPlainObject(data.upgrades),
         cooldowns: toPlainObject(data.cooldowns),
     };
@@ -139,6 +142,7 @@ export async function setEconomyMetadata(client, guildId, userId, value) {
     }
 
     await ensureEconomyAccount(client, guildId, userId);
+    await getInventory(client, guildId, userId);
     const pool = getPool(client);
     const dbClient = await pool.connect();
 
@@ -185,6 +189,7 @@ export async function mutateEconomyMetadata(client, guildId, userId, updater) {
     }
 
     await ensureEconomyAccount(client, guildId, userId);
+    await getInventory(client, guildId, userId);
     const pool = getPool(client);
     const dbClient = await pool.connect();
 
