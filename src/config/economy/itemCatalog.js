@@ -22,10 +22,10 @@ const shopDefinitions = shopItems.map((item) => ({
     category: SHOP_CATEGORY_BY_TYPE[item.type] || 'special',
     rarity: shopRarity(item.price),
     type: item.type,
-    baseValue: Number.isSafeInteger(item.sellValue)
-        ? item.sellValue
-        : Math.floor(item.price * 0.2),
-    sellable: item.type === 'consumable' || item.id === 'bank_note',
+    // Shop resale values are deliberately left unset until Phase 5 defines
+    // and balances the selling economy.
+    baseValue: Number.isSafeInteger(item.sellValue) ? item.sellValue : null,
+    sellable: item.sellable === true && Number.isSafeInteger(item.sellValue),
     stackable: item.type === 'consumable' || item.id === 'bank_note',
     maxQuantity: item.maxQuantity || (item.id === 'bank_note' ? 99 : null),
     effect: item.effect || null,
@@ -244,7 +244,18 @@ const activityDefinitions = [
 
 const allItems = [...shopDefinitions, ...activityDefinitions];
 const byId = new Map(
-    allItems.map((item) => [item.id, Object.freeze({ ...item })])
+    allItems.map((item) => [
+        item.id,
+        Object.freeze({
+            ...item,
+            tradeable: item.tradeable ?? item.type !== 'role',
+            bound: item.bound ?? item.type === 'role',
+            consumable: item.consumable ?? item.type === 'consumable',
+            usable: item.usable ?? item.type === 'consumable',
+            durability: item.durability ?? null,
+            itemStateSchema: item.itemStateSchema ?? {},
+        }),
+    ])
 );
 
 export const itemCatalog = Object.freeze([...byId.values()]);
