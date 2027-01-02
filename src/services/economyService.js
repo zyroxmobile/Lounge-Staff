@@ -178,12 +178,20 @@ class EconomyService {
             transactionType: 'work_reward',
             description: 'Employment shift payout',
             idempotencyKey: key,
-            metadataUpdater: (current) => {
+            metadataUpdater: (current, balances, currentInventory, inventoryDetails) => {
                 const metadata = { ...current };
                 const lastWork = Number(metadata.lastWork) || 0;
                 const inventory = { ...(metadata.inventory || {}) };
                 const extraShifts = Number(inventory.extra_work) || 0;
-                const hasLaptop = (Number(inventory.laptop) || 0) > 0;
+                const laptop = inventoryDetails?.laptop;
+                const hasLaptop = Boolean(
+                    laptop &&
+                    laptop.itemState?.equipped === true &&
+                    (laptop.itemState.durability === null ||
+                        laptop.itemState.durability === undefined ||
+                        Number(laptop.itemState.durability) > 0)
+                );
+                const inventoryStateChanges = [];
                 let usedConsumable = false;
 
                 if (now < lastWork + cooldownMs) {
@@ -234,6 +242,17 @@ class EconomyService {
                 if (hasLaptop) {
                     earned = Math.round(earned * 1.5);
                     laptopBonusApplied = true;
+                    if (laptop.itemState.durability !== null &&
+                        laptop.itemState.durability !== undefined) {
+                        const nextDurability = Math.max(0, Number(laptop.itemState.durability) - 1);
+                        inventoryStateChanges.push({
+                            itemId: 'laptop',
+                            patch: {
+                                durability: nextDurability,
+                                ...(nextDurability === 0 ? { equipped: false } : {}),
+                            },
+                        });
+                    }
                 }
 
                 shiftsCompleted += shiftConfig.shiftCredit;
@@ -294,6 +313,7 @@ class EconomyService {
                     direction: 'add',
                     balanceType: 'pouch',
                     metadata: nextMetadata,
+                    inventoryStateChanges,
                     result: receipt,
                 };
             },
