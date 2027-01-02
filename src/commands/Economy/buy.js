@@ -277,6 +277,9 @@ export default {
             (item.type === 'consumable' || item.type === 'tool'
                 ? `\n\n🎒 **Added ${quantity}x ${item.name} to your inventory!**`
                 : '') +
+            (getItemDefinition(itemId)?.equipmentSlot
+                ? '\n\n🧰 This tool starts unequipped. Use `/use` to equip it before its activity bonus applies.'
+                : '') +
             roleNote;
 
         const embed = successEmbed(
