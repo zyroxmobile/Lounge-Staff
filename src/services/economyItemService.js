@@ -12,7 +12,9 @@ import {
 import {
     getInventory,
     getInventoryForUpdate,
+    getInventoryDetailsForUpdate,
     applyInventoryChangesInTransaction,
+    applyInventoryStateChangesInTransaction,
 } from './economyInventoryService.js';
 
 const ACCOUNT_TABLE = pgConfig.tables.economy_accounts;
@@ -217,10 +219,15 @@ export async function applyEconomyOutcome(client, options) {
             ids.guildId,
             ids.userId
         );
-        const currentInventory = await getInventoryForUpdate(
+        const currentInventoryDetails = await getInventoryDetailsForUpdate(
             dbClient,
             ids.guildId,
             ids.userId
+        );
+        const currentInventory = Object.fromEntries(
+            Object.entries(currentInventoryDetails).map(([itemId, record]) => [
+                itemId, record.quantity
+            ])
         );
 
         const pouchBefore = Number(accountResult.rows[0].pouch_balance);
@@ -263,10 +270,18 @@ export async function applyEconomyOutcome(client, options) {
             };
         }
 
-        const proposal = await metadataUpdater({
-            ...currentMetadata,
-            inventory: { ...currentInventory },
-        });
+        const proposal = await metadataUpdater(
+            {
+                ...currentMetadata,
+                inventory: { ...currentInventory },
+            },
+            {
+                pouchBalance: pouchBefore,
+                bankBalance,
+            },
+            currentInventory,
+            currentInventoryDetails
+        );
 
         if (
             !proposal ||
@@ -369,6 +384,15 @@ export async function applyEconomyOutcome(client, options) {
                 ids.guildId,
                 ids.userId,
                 inventoryChanges
+            );
+        }
+
+        if (Array.isArray(proposal.inventoryStateChanges) && proposal.inventoryStateChanges.length > 0) {
+            await applyInventoryStateChangesInTransaction(
+                dbClient,
+                ids.guildId,
+                ids.userId,
+                proposal.inventoryStateChanges
             );
         }
 
