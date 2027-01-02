@@ -3,11 +3,14 @@ import { validateDiscordId } from '../utils/validation.js';
 import { createError, ErrorTypes } from '../utils/errorHandler.js';
 import { getItemDefinition } from '../config/economy/itemCatalog.js';
 import { ensureEconomyAccount } from './economyAccountService.js';
+import { getEconomyData } from '../utils/economy.js';
 import {
     getInventory,
+    getInventoryDetails,
     getInventoryDetailsForUpdate,
     applyInventoryChangesInTransaction,
 } from './economyInventoryService.js';
+import { recordProgressEventInTransaction } from './economyProgressionService.js';
 
 const ACCOUNTS = pgConfig.tables.economy_accounts;
 const INVENTORY = pgConfig.tables.economy_inventory;
@@ -30,6 +33,46 @@ function getPool(client) {
             'Equipment upgrades are temporarily unavailable.');
     }
     return pool;
+}
+
+export async function getEquipmentUpgradeQuote(client, guildId, userId, itemId) {
+    const ids = validateIds(guildId, userId);
+    const normalizedId = String(itemId || '').trim().toLowerCase();
+    const definition = getItemDefinition(normalizedId);
+    if (!definition?.equipmentSlot || !Array.isArray(definition.upgradePlan) || !definition.upgradePlan.length) {
+        throw createError('Item cannot be upgraded', ErrorTypes.USER_INPUT,
+            'Choose an owned equipment item with an available upgrade path.');
+    }
+    const details = await getInventoryDetails(client, ids.guildId, ids.userId);
+    const record = details[normalizedId];
+    if (!record || record.quantity < 1) {
+        throw createError('Equipment not owned', ErrorTypes.USER_INPUT,
+            `You do not own ${definition.name}.`);
+    }
+    const currentLevel = Math.max(0, Number(record.itemState?.upgradeLevel) || 0);
+    const nextUpgrade = definition.upgradePlan[currentLevel];
+    if (!nextUpgrade) {
+        throw createError('Maximum upgrade reached', ErrorTypes.USER_INPUT,
+            `${definition.name} is already at its maximum upgrade level.`);
+    }
+    const account = await getEconomyData(client, ids.guildId, ids.userId);
+    const materials = (nextUpgrade.materials || []).map((material) => ({
+        itemId: material.itemId,
+        name: getItemDefinition(material.itemId)?.name || material.itemId,
+        required: Number(material.quantity),
+        owned: Number(details[material.itemId]?.quantity) || 0,
+    }));
+    return {
+        item: definition,
+        currentLevel,
+        nextLevel: currentLevel + 1,
+        cost: Number(nextUpgrade.crystalCost),
+        bonus: Number(nextUpgrade.bonus),
+        materials,
+        pouchBalance: Number(account.pouchBalance) || 0,
+        affordable: Number(account.pouchBalance) >= Number(nextUpgrade.crystalCost) &&
+            materials.every((material) => material.owned >= material.required),
+    };
 }
 
 export async function upgradeEquipment(client, {
@@ -79,12 +122,21 @@ export async function upgradeEquipment(client, {
         const equipment = records[normalizedId];
 
         if (duplicate.rows.length) {
+            const levelNow = Math.max(0, Number(equipment?.itemState?.upgradeLevel) || 0);
+            const completedLevel = Math.max(0, levelNow - 1);
+            const priorUpgrade = definition.upgradePlan[completedLevel] || null;
             await dbClient.query('COMMIT');
             return {
                 duplicate: true,
                 transactionId: duplicate.rows[0].id,
                 amount: Number(duplicate.rows[0].amount),
+                cost: Number(duplicate.rows[0].amount),
+                oldLevel: completedLevel,
+                newLevel: levelNow,
+                bonus: Number(priorUpgrade?.bonus) || 0,
+                materials: priorUpgrade?.materials || [],
                 pouchBalance: Number(accountResult.rows[0].pouch_balance),
+                bankBalance: Number(accountResult.rows[0].bank_balance),
                 itemState: equipment?.itemState || null,
             };
         }
@@ -190,6 +242,8 @@ export async function upgradeEquipment(client, {
             [ids.guildId, ids.userId, normalizedId, nextLevel]
         );
 
+        await recordProgressEventInTransaction(dbClient, ids.guildId, ids.userId, 'equipment_upgrade', { currencySpent: cost });
+
         await dbClient.query('COMMIT');
         return {
             duplicate: false,
@@ -212,4 +266,4 @@ export async function upgradeEquipment(client, {
     }
 }
 
-export default { upgradeEquipment };
+export default { getEquipmentUpgradeQuote, upgradeEquipment };
