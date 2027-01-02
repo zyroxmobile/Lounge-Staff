@@ -1,4 +1,3 @@
-
 import { logger } from '../utils/logger.js';
 
 export const botConfig = {
@@ -105,10 +104,7 @@ export const botConfig = {
     cooldowns: {
       daily: 24 * 60 * 60 * 1000,
       work: 30 * 60 * 1000,
-      heist: 60 * 60 * 1000,
     },
-    robSuccessRate: 0.35,
-    robFailJailTime: 7200000,
   },
 
   shop: {},
