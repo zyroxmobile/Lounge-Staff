@@ -1,11 +1,12 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { successEmbed } from '../../utils/embeds.js';
 import { formatCurrency } from '../../utils/economy.js';
+import { getCumulativeUpgradeBonus } from '../../config/economy/itemCatalog.js';
 import { changeBalanceWithMetadata } from '../../services/economyTransactionService.js';
 import { withErrorHandling, createError, ErrorTypes } from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
-const MINE_COOLDOWN = 60 * 60 * 1000;
+const MINE_COOLDOWN = 15_000;
 const BASE_MIN_REWARD = 400;
 const BASE_MAX_REWARD = 1200;
 const MINE_LOCATIONS = [
@@ -73,7 +74,7 @@ export default {
                     throw createError(
                         'Mining cooldown active',
                         ErrorTypes.RATE_LIMIT,
-                        `Your mining tools are cooling down. Wait **${Math.ceil(remaining / 60000)} minutes** before mining again.`,
+                        `Your mining tools are cooling down. Try again in **${Math.ceil(remaining / 1000)} seconds**.`,
                         { remaining, cooldownType: 'mine' }
                     );
                 }
@@ -83,7 +84,12 @@ export default {
                 const hasDiamondPickaxe = isUsableEquippedTool(diamond);
                 const hasPickaxe = !hasDiamondPickaxe && isUsableEquippedTool(regular);
 
-                const multiplier = hasDiamondPickaxe ? 2 : hasPickaxe ? 1.2 : 1;
+                const selectedTool = hasDiamondPickaxe ? diamond : hasPickaxe ? regular : null;
+                const upgradeBonus = selectedTool
+                    ? getCumulativeUpgradeBonus(hasDiamondPickaxe ? 'diamond_pickaxe' : 'pickaxe', selectedTool.itemState?.upgradeLevel)
+                    : 0;
+                const baseMultiplier = hasDiamondPickaxe ? 2 : hasPickaxe ? 1.2 : 1;
+                const multiplier = Math.min(hasDiamondPickaxe ? 2.15 : 1.35, baseMultiplier + upgradeBonus);
                 const earned = Math.round(baseEarned * multiplier);
 
                 const inventoryStateChanges = [];
@@ -122,11 +128,9 @@ export default {
 
         const result = transaction.result || {};
         const earned = Number(result.earned) || 0;
-        const multiplierMessage = result.multiplier === 2
-            ? '\n💎 **Aether Pickaxe Bonus: +100%**'
-            : result.multiplier === 1.2
-                ? '\n⛏️ **Crystal Pickaxe Bonus: +20%**'
-                : '';
+        const multiplierMessage = result.toolUsed
+            ? `\n🛠️ Equipment bonus applied: +${Math.round(((result.multiplier || 1) - (result.toolUsed === 'diamond_pickaxe' ? 2 : 1.2)) * 100)}% upgrade benefit.`
+            : '';
 
         const toolMessage = result.toolUsed
             ? `\n🛠️ Used **${result.toolUsed === 'diamond_pickaxe' ? 'Aether Pickaxe' : 'Crystal Pickaxe'}**.`
@@ -139,7 +143,7 @@ export default {
             name: 'New Pouch Balance',
             value: formatCurrency(transaction.balances?.pouchBalance ?? 0),
             inline: true,
-        }).setFooter({ text: 'Next mining trip available in 1 hour.' });
+        }).setFooter({ text: 'Next mining trip available in 15 seconds.' });
 
         await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
     }, { command: 'mine' }),
