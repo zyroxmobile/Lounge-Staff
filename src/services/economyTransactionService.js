@@ -11,7 +11,9 @@ import {
 import {
     getInventory,
     getInventoryForUpdate,
+    getInventoryDetailsForUpdate,
     applyInventoryChangesInTransaction,
+    applyInventoryStateChangesInTransaction,
 } from './economyInventoryService.js';
 
 const ACCOUNT_TABLE = pgConfig.tables.economy_accounts;
@@ -314,11 +316,19 @@ export async function changeBalanceWithMetadata(
         const balancesBefore = normalizeBalance(lockedRow);
         let metadata = null;
         let currentInventory = {};
+        let currentInventoryDetails = {};
 
         if (metadataUpdater) {
             await ensureEconomyMetadataRow(dbClient, ids.guildId, ids.userId);
             metadata = await readEconomyMetadataForUpdate(dbClient, ids.guildId, ids.userId);
-            currentInventory = await getInventoryForUpdate(dbClient, ids.guildId, ids.userId);
+            currentInventoryDetails = await getInventoryDetailsForUpdate(
+                dbClient, ids.guildId, ids.userId
+            );
+            currentInventory = Object.fromEntries(
+                Object.entries(currentInventoryDetails).map(([itemId, record]) => [
+                    itemId, record.quantity
+                ])
+            );
         }
 
         const existing = await getExistingTransaction(dbClient, ids.guildId, key);
@@ -349,7 +359,8 @@ export async function changeBalanceWithMetadata(
             const updatedProposal = await metadataUpdater(
                 metadataForUpdater,
                 balancesBefore,
-                currentInventory
+                currentInventory,
+                currentInventoryDetails
             );
             if (!updatedProposal || typeof updatedProposal !== 'object') {
                 throw new TypeError('metadataUpdater must return a transaction proposal.');
@@ -481,6 +492,15 @@ export async function changeBalanceWithMetadata(
                 ids.guildId,
                 ids.userId,
                 inventoryChanges
+            );
+        }
+
+        if (Array.isArray(proposal.inventoryStateChanges) && proposal.inventoryStateChanges.length > 0) {
+            await applyInventoryStateChangesInTransaction(
+                dbClient,
+                ids.guildId,
+                ids.userId,
+                proposal.inventoryStateChanges
             );
         }
 
