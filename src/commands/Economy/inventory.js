@@ -1,9 +1,7 @@
 import { SlashCommandBuilder } from 'discord.js';
 import { createEmbed } from '../../utils/embeds.js';
-import {
-    getEconomyData,
-    formatCurrency,
-} from '../../utils/economy.js';
+import { getEconomyData, formatCurrency } from '../../utils/economy.js';
+import { getInventoryDetails } from '../../services/economyInventoryService.js';
 import { itemCatalog } from '../../config/economy/itemCatalog.js';
 import {
     withErrorHandling,
@@ -21,6 +19,7 @@ const CATEGORY_LABELS = {
     consumables: 'Consumables',
     materials: 'Materials',
     collectibles: 'Collectibles',
+    cosmetics: 'Cosmetics',
     special: 'Special',
 };
 
@@ -33,47 +32,23 @@ const RARITY_ORDER = {
     mythic: 6,
 };
 
-function normalizeOwnedItems(inventory) {
-    const definitions = new Map(itemCatalog.map((item) => [item.id, item]));
-
-    return Object.entries(inventory || {})
-        .map(([itemId, quantity]) => {
-            const item = definitions.get(itemId);
-            const safeQuantity = Number(quantity);
-
-            if (!Number.isSafeInteger(safeQuantity) || safeQuantity <= 0) {
-                return null;
-            }
-
-            return {
-                itemId,
-                item,
-                quantity: safeQuantity,
-            };
-        })
-        .filter(Boolean);
-}
-
 function sortItems(items, sortBy) {
     const sorted = [...items];
-
     if (sortBy === 'quantity') {
         return sorted.sort((a, b) =>
             b.quantity - a.quantity ||
-            (a.item?.name || a.itemId).localeCompare(b.item?.name || b.itemId)
+            (a.definition?.name || a.itemId).localeCompare(b.definition?.name || b.itemId)
         );
     }
-
     if (sortBy === 'rarity') {
         return sorted.sort((a, b) =>
-            (RARITY_ORDER[b.item?.rarity] || 0) -
-            (RARITY_ORDER[a.item?.rarity] || 0) ||
-            (a.item?.name || a.itemId).localeCompare(b.item?.name || b.itemId)
+            (RARITY_ORDER[b.definition?.rarity] || 0) -
+            (RARITY_ORDER[a.definition?.rarity] || 0) ||
+            (a.definition?.name || a.itemId).localeCompare(b.definition?.name || b.itemId)
         );
     }
-
     return sorted.sort((a, b) =>
-        (a.item?.name || a.itemId).localeCompare(b.item?.name || b.itemId)
+        (a.definition?.name || a.itemId).localeCompare(b.definition?.name || b.itemId)
     );
 }
 
@@ -92,6 +67,7 @@ export default {
                     { name: 'Consumables', value: 'consumables' },
                     { name: 'Materials', value: 'materials' },
                     { name: 'Collectibles', value: 'collectibles' },
+                    { name: 'Cosmetics', value: 'cosmetics' },
                     { name: 'Special', value: 'special' },
                 )
         )
@@ -122,11 +98,10 @@ export default {
         const sortBy = interaction.options.getString('sort') || 'name';
         const requestedPage = interaction.options.getInteger('page') || 1;
 
-        const userData = await getEconomyData(
-            client,
-            interaction.guildId,
-            interaction.user.id
-        );
+        const [userData, details] = await Promise.all([
+            getEconomyData(client, interaction.guildId, interaction.user.id),
+            getInventoryDetails(client, interaction.guildId, interaction.user.id),
+        ]);
 
         if (!userData) {
             throw createError(
@@ -136,10 +111,9 @@ export default {
             );
         }
 
-        let owned = normalizeOwnedItems(userData.inventory);
-
+        let owned = Object.values(details).filter((entry) => entry.quantity > 0);
         if (category !== 'all') {
-            owned = owned.filter((entry) => entry.item?.category === category);
+            owned = owned.filter((entry) => entry.definition?.category === category);
         }
 
         owned = sortItems(owned, sortBy);
@@ -147,15 +121,21 @@ export default {
         const totalItems = owned.length;
         const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
         const page = Math.min(requestedPage, totalPages);
-        const start = (page - 1) * PAGE_SIZE;
-        const pageItems = owned.slice(start, start + PAGE_SIZE);
+        const pageItems = owned.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
 
-        const itemLines = pageItems.map(({ item, itemId, quantity }) => {
+        const itemLines = pageItems.map((record) => {
+            const item = record.definition;
             if (!item) {
-                return `📦 **${itemId}** ×${quantity}\nLegacy item definition pending catalog review.`;
+                return `📦 **${record.itemId}** ×${record.quantity}\nLegacy item definition pending catalog review.`;
             }
-
-            return `${item.emoji} **${item.name}** ×${quantity} · ${item.rarity}`;
+            const equipmentStatus = item.equipmentSlot
+                ? ` · ${record.itemState?.equipped ? 'Equipped' : 'Unequipped'}`
+                : '';
+            const durability = item.equipmentSlot && record.itemState?.durability !== null &&
+                record.itemState?.durability !== undefined
+                ? ` · Durability ${record.itemState.durability}/${item.durability}`
+                : '';
+            return `${item.emoji} **${item.name}** ×${record.quantity} · ${item.rarity}${equipmentStatus}${durability}`;
         });
 
         const upgradeLines = Object.entries(userData.upgrades || {})
@@ -175,26 +155,10 @@ export default {
             title: `🎒 ${interaction.user.username}'s Inventory`,
             description,
         }).addFields(
-            {
-                name: 'Category',
-                value: CATEGORY_LABELS[category] || 'All Items',
-                inline: true,
-            },
-            {
-                name: 'Owned Item Stacks',
-                value: `${totalItems}`,
-                inline: true,
-            },
-            {
-                name: 'Page',
-                value: `${page}/${totalPages}`,
-                inline: true,
-            },
-            {
-                name: 'Pouch Balance',
-                value: formatCurrency(userData.pouchBalance),
-                inline: true,
-            },
+            { name: 'Category', value: CATEGORY_LABELS[category] || 'All Items', inline: true },
+            { name: 'Owned Item Stacks', value: `${totalItems}`, inline: true },
+            { name: 'Page', value: `${page}/${totalPages}`, inline: true },
+            { name: 'Pouch Balance', value: formatCurrency(userData.pouchBalance), inline: true },
         );
 
         if (upgradeLines.length && category === 'all') {
@@ -207,7 +171,7 @@ export default {
 
         embed.setThumbnail(interaction.user.displayAvatarURL());
         embed.setFooter({
-            text: `Sorted by ${sortBy} • Use /item to inspect an owned item`,
+            text: `Sorted by ${sortBy} • Use /item to inspect • Use /use to equip tools`,
         });
 
         logger.info('[ECONOMY] Inventory retrieved', {
@@ -219,8 +183,6 @@ export default {
             sortBy,
         });
 
-        await InteractionHelper.safeEditReply(interaction, {
-            embeds: [embed],
-        });
+        await InteractionHelper.safeEditReply(interaction, { embeds: [embed] });
     }, { command: 'inventory' }),
 };
