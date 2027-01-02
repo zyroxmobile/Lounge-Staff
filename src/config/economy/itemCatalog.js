@@ -1,5 +1,12 @@
 import { shopItems } from '../shop/items.js';
 
+const EQUIPMENT_SLOT_BY_ITEM_ID = {
+    pickaxe: 'mining',
+    diamond_pickaxe: 'mining',
+    laptop: 'work',
+    fishing_rod: 'fishing',
+};
+
 const SHOP_CATEGORY_BY_TYPE = {
     tool: 'equipment',
     consumable: 'consumables',
@@ -28,7 +35,11 @@ const shopDefinitions = shopItems.map((item) => ({
     sellable: item.sellable === true && Number.isSafeInteger(item.sellValue),
     stackable: item.type === 'consumable' || item.id === 'bank_note',
     maxQuantity: item.maxQuantity || (item.id === 'bank_note' ? 99 : null),
-    effect: item.effect || null,
+    effect: item.id === 'fishing_rod'
+        ? { ...(item.effect || {}), catchChanceBonus: 0.1 }
+        : (item.effect || null),
+    durability: item.durability ?? null,
+    equipmentSlot: EQUIPMENT_SLOT_BY_ITEM_ID[item.id] || null,
     shopPrice: item.price,
     source: 'shop',
 }));
@@ -243,20 +254,45 @@ const activityDefinitions = [
 ];
 
 const allItems = [...shopDefinitions, ...activityDefinitions];
-const byId = new Map(
-    allItems.map((item) => [
-        item.id,
-        Object.freeze({
-            ...item,
-            tradeable: item.tradeable ?? item.type !== 'role',
-            bound: item.bound ?? item.type === 'role',
-            consumable: item.consumable ?? item.type === 'consumable',
-            usable: item.usable ?? item.type === 'consumable',
-            durability: item.durability ?? null,
-            itemStateSchema: item.itemStateSchema ?? {},
-        }),
-    ])
-);
+const byId = new Map();
+
+for (const item of allItems) {
+    if (!item.id || !/^[a-z0-9_-]{1,64}$/.test(item.id)) {
+        throw new Error(`Invalid Lounge Staff item ID: ${String(item.id)}`);
+    }
+    if (byId.has(item.id)) {
+        throw new Error(`Duplicate Lounge Staff item ID: ${item.id}`);
+    }
+    if (!item.name || !item.description) {
+        throw new Error(`Item ${item.id} is missing its display name or description.`);
+    }
+    if (!['equipment', 'collectibles', 'consumables', 'materials', 'cosmetics', 'special'].includes(item.category)) {
+        throw new Error(`Item ${item.id} has an unsupported category: ${item.category}`);
+    }
+
+    const definition = {
+        ...item,
+        tradeable: item.tradeable ?? item.type !== 'role',
+        bound: item.bound ?? item.type === 'role',
+        consumable: item.consumable ?? item.type === 'consumable',
+        usable: item.usable ?? item.type === 'consumable',
+        durability: item.durability ?? null,
+        maxQuantity: item.maxQuantity ?? null,
+        equipmentSlot: item.equipmentSlot ?? null,
+        itemStateSchema: item.itemStateSchema ?? {},
+    };
+
+    if (definition.equipmentSlot && !['mining', 'fishing', 'work', 'cleaning', 'hunting'].includes(definition.equipmentSlot)) {
+        throw new Error(`Item ${item.id} has an unsupported equipment slot.`);
+    }
+    if (definition.equipmentSlot && (!Number.isSafeInteger(definition.durability) || definition.durability <= 0)) {
+        throw new Error(`Equippable item ${item.id} must define positive durability.`);
+    }
+    if (!definition.stackable && definition.maxQuantity !== null && definition.maxQuantity > 1) {
+        throw new Error(`Non-stackable item ${item.id} cannot have maxQuantity greater than one.`);
+    }
+    byId.set(item.id, Object.freeze(definition));
+}
 
 export const itemCatalog = Object.freeze([...byId.values()]);
 
