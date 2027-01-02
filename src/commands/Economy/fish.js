@@ -4,6 +4,7 @@ import { formatCurrency } from '../../utils/economy.js';
 import {
     getItemDefinition,
     getRarityColor,
+    getCumulativeUpgradeBonus,
 } from '../../config/economy/itemCatalog.js';
 import { applyEconomyOutcome } from '../../services/economyItemService.js';
 import {
@@ -13,7 +14,7 @@ import {
 } from '../../utils/errorHandler.js';
 import { InteractionHelper } from '../../utils/interactionHelper.js';
 
-const FISH_COOLDOWN = 45 * 60 * 1000;
+const FISH_COOLDOWN = 15 * 1000;
 
 const FISH_IDS = [
     { id: 'fish_bass', weight: 30 },
@@ -78,14 +79,15 @@ export default {
                     throw createError(
                         'Fishing cooldown active',
                         ErrorTypes.RATE_LIMIT,
-                        `You need to rest before fishing again. Try again in **${Math.ceil(remaining / 60000)} minutes**.`,
+                        `You need to rest before fishing again. Try again in **${Math.ceil(remaining / 1000)} seconds**.`,
                         { remaining, cooldownType: 'fish' }
                     );
                 }
 
                 const rod = inventoryDetails?.fishing_rod;
                 const rodActive = isUsableRod(rod);
-                const catchChance = rodActive ? 0.9 : 0.8;
+                const upgradeBonus = rodActive ? getCumulativeUpgradeBonus('fishing_rod', rod.itemState?.upgradeLevel) : 0;
+                const catchChance = Math.min(0.96, 0.8 + (rodActive ? 0.1 + upgradeBonus : 0));
                 const caught = Math.random() < catchChance;
                 const fishId = caught ? chooseFish() : null;
                 const fish = fishId ? getItemDefinition(fishId) : null;
@@ -161,7 +163,7 @@ export default {
             },
             {
                 name: 'Next Fishing Trip',
-                value: '45 minutes',
+                value: '15 seconds',
                 inline: true,
             }
         );
